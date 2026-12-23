@@ -1,3 +1,43 @@
+"""
+BusPath model, revision v6 (third independent review).
+
+Changes relative to v5 (model_v5.py, outputs in "Model Output v5"):
+  * Negotiated-contract feasibility: for every Monte Carlo draw the analytical
+    interval [phi_min, phi_max] is computed and feasibility means that SOME
+    revenue share within the contract bounds satisfies all conditions. The v5
+    random-contract feasibility (phi sampled) is kept as the comparator.
+  * Break-even task-level speed-up with unlimited demand reported at phi = 0.25 and
+    at the 0.35 ceiling.
+  * Share of accessions processed by the AI (f_proc) separated from the share of
+    working time it applies to (f_ai); default f_proc = f_ai (v5 behaviour).
+  * Upper bound on CAH NPV (Proposition 1, docs/derivations.md section 7).
+  * One-at-a-time feasibility frontier (minimum hub size vs s, P_AI, g, alpha, f).
+
+v5 header follows.
+
+Changes relative to v4 (archived in revision/archive_v4/):
+  * Urban demand is allocated ANNUALLY: x_u,t = min(K - x_r, N c [(1+g)^t - 1]).
+    v4 capped a discount-weighted average demand, i.e. min(K, E[D]) instead of
+    E[min(K, D)], which let later-year demand fill earlier-year idle capacity.
+  * All revenue, vendor payments, costs and NPVs are computed from annual flows.
+    Vendor financing is reported both as contract-period (PV) break-even and as
+    annual cost coverage in every year.
+  * Vendor cost may be fixed, variable or mixed: C_AI,t = F + v Q_t, with Q_t the
+    AI-processed volume (baseline + incremental cases in the AI-applicable share).
+    Without vendor cost data the split is a structural sensitivity, calibrated so
+    that total cost at the reference hub equals the v4 fixed cost.
+  * Rural demand coverage x_r / V_rural is reported; joint feasibility with full
+    coverage is reported separately from economic feasibility.
+  * CAH infrastructure is split into scanner and IT/integration components;
+    number of participating CAHs is explicit; grant follows USDA DLT terms with an
+    award probability calibrated to FY2020 award data; grant-funded capital can
+    reduce the Medicare depreciable basis.
+  * Additional measures: economic-surplus NPV (redeployed pathologist time valued at
+    compensation) and displacement NPV (rural revenue transferred from an existing
+    provider rather than incremental to the health system).
+
+See docs/derivations.md.
+"""
 import os, time, itertools
 import numpy as np
 import pandas as pd
@@ -6,78 +46,130 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 from matplotlib.patches import Patch
-from scipy.optimize import differential_evolution
+from scipy.optimize import differential_evolution, NonlinearConstraint, brentq
+from scipy.stats import spearmanr
 
-OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Model Output")
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUTPUT_DIR = os.path.join(HERE, "outputs")
 
-# ── Global publication style ────────────────────────────────────────────────
 plt.rcParams.update({
-    "font.family":       "serif",
-    "font.size":         9,
-    "axes.linewidth":    0.8,
-    "axes.edgecolor":    "black",
-    "xtick.direction":   "out",
-    "ytick.direction":   "out",
-    "xtick.major.width": 0.8,
-    "ytick.major.width": 0.8,
-    "legend.frameon":    True,
-    "legend.edgecolor":  "black",
-    "legend.framealpha": 1.0,
-    "figure.dpi":        150,
+    "font.family": "serif", "font.size": 9, "axes.linewidth": 0.8,
+    "axes.edgecolor": "black", "xtick.direction": "out", "ytick.direction": "out",
+    "xtick.major.width": 0.8, "ytick.major.width": 0.8, "legend.frameon": True,
+    "legend.edgecolor": "black", "legend.framealpha": 1.0, "figure.dpi": 150,
 })
+GS = {"black": "#000000", "dark": "#2b2b2b", "mid_dark": "#555555", "mid": "#888888",
+      "mid_light": "#aaaaaa", "light": "#cccccc", "very_light": "#e8e8e8", "white": "#ffffff"}
 
-# Greyscale palette — from black to light grey
-GS = {
-    "black":      "#000000",
-    "dark":       "#2b2b2b",
-    "mid_dark":   "#555555",
-    "mid":        "#888888",
-    "mid_light":  "#aaaaaa",
-    "light":      "#cccccc",
-    "very_light": "#e8e8e8",
-    "white":      "#ffffff",
-}
+SEED = 42
+N_MC = 50_000
+PHI_LO, PHI_HI = 0.05, 0.35          # contract bounds for phi (deterministic analyses)
+PHI_LO_MC = 0.15                     # lower bound of the Monte Carlo phi range (reported alongside PHI_LO)
+
+# USDA DLT FY2020 awards (USDA OIG Audit 09601-0001-24, Fig. 1: 117 and 86 awards);
+# applications 276 and 534 per USDA DLT webinar (2021), as supplied by the authors.
+GRANT_P_POOLED = (117 + 86) / (276 + 534)       # 0.2506
+GRANT_P_WINDOWS = (86 / 534, 117 / 276)         # 0.161, 0.424
 
 # ── Parameters ───────────────────────────────────────────────────────────────
+# Classes (docs/parameter_evidence.md): E empirical, D derived, C contract design,
+# A modelling assumption, S structural sensitivity / scenario.
 BASE = {
-    "N":              30,
-    "alpha":          1.37,
-    "phi":            0.25,
-    "r_urban":        60.43,
-    "V_base":         20_000,
-    "C_urban":        350_000,
-    "cases_per_FTE":  4_000,
-    "r_CAH_medicare": 34.80,
-    "medicare_share": 0.60,
-    "V_rural":        9_500,
-    "delta_HPSA":     0.0,
-    "P_AI_cost":      1_500_000,
-    "P_rural_AI":     200_000,
-    "C_infra":        400_000,
-    "R_CAH_cap":      0.645,
-    "G_federal":      150_000,
-    "discount_rate":  0.05,
-    "years":          5,
+    # workforce / AI
+    "N":               30,        # A  urban pathologist FTEs (integer)
+    "alpha":           1.37,      # D/A task-level speed-up on AI-applicable work
+    "f_ai":            0.50,      # A  share of sign-out workload the AI applies to
+    "f_proc":          None,      # S  share of accessions processed by the AI (None = f_ai)
+    "cases_per_FTE":   3_300,     # E  pre-AI surgical cases / FTE / yr (Ho 2014)
+    "s_per_case":      5.0,       # A  (unsupported) billable professional services / accession
+    # demand
+    "g_growth":        0.025,     # E  annual accession growth (Ho 2014)
+    "theta":           None,      # S  override: constant absorbable share of N*c (inf = unlimited)
+    "V_rural":         9_500,     # A  rural demand, cases / yr
+    # prices
+    "r_prof":          34.80,     # D  Medicare PFS professional rate, $ / service (CMS CY2019)
+    "r_urban_global":  60.43,     # S  office-setting rate (optimistic scenario)
+    "urban_rate_basis": "professional",
+    "m_urban":         0.45,      # A  Medicare share of incremental urban services
+    "medicare_share":  0.2922,    # E  CAH Medicare share (Flex 2023 OP payer mix)
+    "k_nonmed":        1.20,      # A  non-Medicare / Medicare rate (bounds: CBO, MedPAC, Cooper)
+    "hpsa":            0,
+    "hpsa_rate":       0.10,
+    # compensation
+    "C_path":          350_000,   # A  fully loaded compensation, $ / FTE / yr
+    # contract (C = design parameters)
+    "contract":        "shared_all",
+    "phi":             0.25,
+    "P_rural_AI":      200_000,   # flat rural fee (flat_fee comparison contract only)
+    # vendor cost
+    "P_AI_cost":       1_500_000, # A  vendor annual cost AT THE REFERENCE HUB, $ / yr
+    "fixed_share":     1.0,       # S  share of reference cost that is fixed (1 = v4 specification)
+    # CAH infrastructure
+    "C_infra":         400_000,   # A  capital per CAH site (scanner + IT + integration), $
+    "scanner_share":   1.0,       # S  scanner share of C_infra (1 = v4 specification)
+    "om_frac":         0.135,     # E  scanner service contract / scanner cost / yr (MSK 7-20%)
+    "o_IT":            0.0,       # S  recurring IT/storage/connectivity / non-scanner capex / yr
+    "n_cah":           1,         # S  number of CAH sites with their own scanning infrastructure
+    "life_years":      7,         # E  scanner depreciation (MSK)
+    "slides_per_case": 7.8,       # D  Ho 2014
+    "cost_per_slide":  0.855,     # E  MSK scanning labour $ / slide
+    "cost_reimb":      1.01,      # E  CAH reasonable-cost rate
+    "sequestration":   0.02,      # E
+    # grant (scenario B)
+    "grant_program":   False,
+    "grant_match":     0.15,      # USDA DLT minimum match, share of requested grant
+    "grant_min":       50_000,
+    "grant_max":       750_000,
+    "grant_awarded":   1,
+    "grant_reduces_basis": True,  # A  conservative: no Medicare depreciation on grant-funded cost
+    "hub_finance":     False,
+    # finance
+    "discount_rate":   0.05,
+    "years":           5,
 }
 
 DISTRIBUTIONS = {
     "alpha":          ("triangular", 1.15, 1.37, 1.84),
+    "f_ai":           ("uniform",    0.20, 1.00),
     "phi":            ("uniform",    0.15, 0.35),
-    "N":              ("uniform",    15,   60),
-    "r_urban":        ("triangular", 51.0,  60.43, 70.0),
-    "V_base":         ("triangular", 12_000, 20_000, 35_000),
-    "cases_per_FTE":  ("triangular", 3_000, 4_000, 5_000),
-    "C_urban":        ("normal",     350_000, 30_000),
-    "r_CAH_medicare": ("triangular", 28.0,  34.80, 42.0),
-    "medicare_share": ("uniform",    0.45,  0.75),
+    "N":              ("integer",    15,   60),
+    "cases_per_FTE":  ("triangular", 3_000, 3_300, 5_000),
+    "s_per_case":     ("uniform",    1.5,  8.75),
+    "g_growth":       ("triangular", 0.0,  0.025, 0.05),
     "V_rural":        ("triangular", 6_000, 9_500, 15_000),
-    "delta_HPSA":     ("triangular", 0.0,   0.034, 0.10),
-    "P_AI_cost":      ("triangular", 500_000,  1_500_000, 3_000_000),
-    "P_rural_AI":     ("triangular", 80_000,   200_000,   500_000),
-    "C_infra":        ("triangular", 150_000,  400_000,   600_000),
-    "R_CAH_cap":      ("uniform",    0.449, 0.90),
-    "G_federal":      ("uniform",    50_000, 250_000),
+    "r_prof":         ("triangular", 28.0, 34.80, 42.0),
+    "m_urban":        ("uniform",    0.30, 0.60),
+    "medicare_share": ("uniform",    0.20, 0.60),
+    "k_nonmed":       ("triangular", 0.90, 1.20, 2.12),
+    "C_path":         ("truncnormal", 350_000, 30_000, 200_000),
+    "P_AI_cost":      ("triangular", 500_000, 1_500_000, 3_000_000),
+    "C_infra":        ("triangular", 150_000, 400_000, 600_000),
+    "om_frac":        ("uniform",    0.07, 0.20),
+    "cost_per_slide": ("uniform",    0.79, 0.92),
+    "grant_awarded":  ("bernoulli",  GRANT_P_POOLED),
+}
+
+SCENARIOS = {
+    "A_baseline":        {},
+    "B_grant":           {"grant_program": True},
+    "C_hub_financed":    {"hub_finance": True},
+    "D_unlimited_urban": {"hub_finance": True, "theta": np.inf},
+    "E_optimistic":      {"hub_finance": True, "theta": np.inf, "urban_rate_basis": "global", "hpsa": 1},
+    "F_no_growth":       {"hub_finance": True, "theta": 0.0},
+    "G_flat_fee":        {"hub_finance": True, "contract": "flat_fee"},
+    "H_mixed_cost":      {"hub_finance": True, "fixed_share": 0.5},
+    "I_variable_cost":   {"hub_finance": True, "fixed_share": 0.0},
+}
+SCENARIO_LABELS = {
+    "A_baseline":        "A. Baseline: standalone CAH, no grant, annual growth-limited urban demand, fixed vendor cost",
+    "B_grant":           "B. A + USDA DLT grant (awarded with historical probability 0.251)",
+    "C_hub_financed":    "C. A + hub funds CAH gap from retained revenue",
+    "D_unlimited_urban": "D. C + unlimited absorbable urban demand (original assumption)",
+    "E_optimistic":      "E. D + office (global) urban rate + HPSA bonus",
+    "F_no_growth":       "F. C + no urban growth (downside)",
+    "G_flat_fee":        "G. C with flat-fee contract (phi x urban revenue + $200k rural fee)",
+    "H_mixed_cost":      "H. C with 50% fixed / 50% volume-variable vendor cost (structural)",
+    "I_variable_cost":   "I. C with fully volume-variable vendor cost (structural)",
 }
 
 GRID = {
@@ -86,838 +178,923 @@ GRID = {
     "N":     [10, 20, 30, 50, 75, 100],
 }
 
+
 # ── Model equations ──────────────────────────────────────────────────────────
-def blended_r_cah(p):
-    r_m = float(p["r_CAH_medicare"])
-    ms  = float(p["medicare_share"])
-    return r_m * ms + r_m * 1.20 * (1 - ms)
+def alpha_eff(p):
+    a, f = float(p["alpha"]), float(p["f_ai"])
+    return 1.0 / ((1.0 - f) + f / a) if a > 0 else 0.0
+
+
+def disc(p):
+    """Discount factors for t = 1..T."""
+    r = float(p["discount_rate"]); T = int(p["years"])
+    return np.array([(1 + r) ** -t for t in range(1, T + 1)])
+
+
+def annuity(rate, years):
+    return sum(1 / (1 + rate) ** t for t in range(1, int(years) + 1))
+
+
+def npv(cf, rate):
+    return float(sum(c / (1 + rate) ** t for t, c in enumerate(cf)))
+
+
+def payer_mix_factor(m, k):
+    return m + k * (1 - m)
+
+
+def blended_rate(p):
+    r, m, k = float(p["r_prof"]), float(p["medicare_share"]), float(p["k_nonmed"])
+    return r * m * (1 + float(p["hpsa"]) * float(p["hpsa_rate"])) + k * r * (1 - m)
+
+
+def urban_rate(p):
+    base = p["r_urban_global"] if p["urban_rate_basis"] == "global" else p["r_prof"]
+    return float(base) * payer_mix_factor(float(p["m_urban"]), float(p["k_nonmed"]))
+
+
+def urban_demand(p):
+    """Absorbable incremental urban demand by year, cases (t = 1..T)."""
+    T = int(p["years"]); Nc = float(p["N"]) * float(p["cases_per_FTE"])
+    th = p.get("theta")
+    if th is not None:
+        return np.full(T, np.inf if not np.isfinite(th) else float(th) * Nc)
+    g = float(p["g_growth"])
+    return np.array([Nc * ((1 + g) ** t - 1) for t in range(1, T + 1)])
+
+
+def allocate(p):
+    """Annual capacity allocation (cases / yr)."""
+    N = float(p["N"]); c = float(p["cases_per_FTE"]); a_e = alpha_eff(p)
+    K = max(a_e - 1.0, 0.0) * N * c
+    R_fte = N * (1.0 - 1.0 / a_e) if a_e > 0 else 0.0
+    x_r = min(float(p["V_rural"]), K)
+    D = urban_demand(p)
+    x_u = np.minimum(K - x_r, D)
+    return {"alpha_eff": a_e, "K": K, "R_fte": R_fte, "x_rural": x_r, "x_urban_t": x_u,
+            "D_urban_t": D, "idle_t": K - x_r - x_u}
+
+
+def reference_volume():
+    """AI-processed volume (PV-equivalent annual) at the reference hub (BASE, scenario A)."""
+    return float(processed_volume(BASE, allocate(BASE)) @ disc(BASE) / disc(BASE).sum())
+
+
+def processed_volume(p, al):
+    """AI-processed cases per year: AI-applicable share of baseline + incremental + rural cases."""
+    Nc = float(p["N"]) * float(p["cases_per_FTE"])
+    fp = p.get("f_proc"); fp = float(p["f_ai"]) if fp is None else float(fp)
+    return fp * (Nc + al["x_urban_t"] + al["x_rural"])
+
+
+def vendor_cost(p, al):
+    """C_AI,t = F + v Q_t. Calibrated so total cost at the reference hub equals P_AI_cost."""
+    P = float(p["P_AI_cost"]); lam = float(p["fixed_share"])
+    Q = processed_volume(p, al)
+    v = (1 - lam) * P / Q_REF
+    return lam * P + v * Q, Q, v
+
+
+def infra(p):
+    n = float(p["n_cah"]); C = float(p["C_infra"]) * n
+    C_scan = float(p["scanner_share"]) * C
+    O = float(p["om_frac"]) * C_scan + float(p["o_IT"]) * (C - C_scan)
+    return C, C_scan, O
+
+
+def grant_amount(p):
+    if not p["grant_program"] or not p["grant_awarded"]:
+        return 0.0
+    C, _, _ = infra(p)
+    return float(np.clip(C / (1 + float(p["grant_match"])), float(p["grant_min"]), float(p["grant_max"])))
+
+
+def cah_scan_cost(p, x_r):
+    return x_r * float(p["slides_per_case"]) * float(p["cost_per_slide"])
+
+
+def cah_cashflows(p, x_r=None):
+    """CAH cash flows t = 0..T before any hub transfer."""
+    if x_r is None:
+        x_r = allocate(p)["x_rural"]
+    T = int(p["years"]); L = int(p["life_years"])
+    C, _, O = infra(p); G = grant_amount(p)
+    basis = C - G if p["grant_reduces_basis"] else C
+    pay = float(p["cost_reimb"]) * (1 - float(p["sequestration"])) * float(p["medicare_share"])
+    S = cah_scan_cost(p, x_r) if x_r > 0 else 0.0
+    cf = np.zeros(T + 1); cf[0] = -C + G
+    for t in range(1, T + 1):
+        dep = basis / L if t <= L else 0.0
+        cf[t] = pay * (dep + O + S) - O - S
+    return cf
 
 
 def evaluate(p):
-    alpha         = float(p["alpha"])
-    phi           = float(p["phi"])
-    N             = float(p["N"])
-    r_urban       = float(p["r_urban"])
-    V_base        = float(p["V_base"])
-    C_urban       = float(p["C_urban"])
-    cases_per_FTE = float(p["cases_per_FTE"])
-    V_rural       = float(p["V_rural"])
-    delta_HPSA    = float(p["delta_HPSA"])
-    P_AI_cost     = float(p["P_AI_cost"])
-    P_rural_AI    = float(p["P_rural_AI"])
-    C_infra       = float(p["C_infra"])
-    R_CAH_cap     = float(p["R_CAH_cap"])
-    G_federal     = float(p["G_federal"])
+    s = float(p["s_per_case"]); phi = float(p["phi"]); c = float(p["cases_per_FTE"])
+    rate = float(p["discount_rate"]); w = disc(p); a = w.sum()
+    al = allocate(p); a_e = al["alpha_eff"]; x_r = al["x_rural"]; x_u = al["x_urban_t"]
 
-    r_CAH = blended_r_cah(p)
+    # Revenue by year ($/yr) = cases x services/accession x $/service
+    r_u, r_r = urban_rate(p), blended_rate(p)
+    Rev_u = x_u * s * r_u
+    Rev_r = x_r * s * r_r
+    Rev = Rev_u + Rev_r
 
-    R             = N * (1.0 - 1.0 / alpha)
-    delta_revenue = (alpha - 1) * N * r_urban * V_base
+    # Contract
+    if p["contract"] == "shared_all":
+        SSC = phi * Rev; SSC_r = phi * Rev_r; P_r = 0.0
+    elif p["contract"] == "flat_fee":
+        SSC = phi * Rev_u; SSC_r = 0.0; P_r = float(p["P_rural_AI"]) if x_r > 0 else 0.0
+    else:
+        raise ValueError(p["contract"])
+    pay_ai = SSC + P_r
+    C_AI, Q, v = vendor_cost(p, al)
+    AI_net = pay_ai - C_AI
 
-    AI_payment_L1 = phi * delta_revenue
-    hospital_gain = (1 - phi) * delta_revenue
+    # Rural staffing sufficiency (annual; rural volume is constant)
+    F_r = x_r / (a_e * c) if a_e > 0 else 0.0
+    F_u = x_u / (a_e * c) if a_e > 0 else np.zeros_like(x_u)
+    comp_r = F_r * float(p["C_path"])
+    rural_net = Rev_r - SSC_r - P_r
+    rural_margin = rural_net - comp_r
+    coverage = x_r / float(p["V_rural"]) if p["V_rural"] > 0 else 1.0
 
-    rural_demand       = V_rural
-    rural_capacity     = R * cases_per_FTE
-    rural_cases_served = min(rural_demand, rural_capacity)
-    capacity_binding   = rural_capacity < rural_demand
+    # CAH
+    cf_cah = cah_cashflows(p, x_r)
+    npv_cah_pre = npv(cf_cah, rate)
+    transfer = max(0.0, -npv_cah_pre) if p["hub_finance"] else 0.0
+    npv_cah = npv_cah_pre + transfer
 
-    I_rural_base = r_CAH * rural_cases_served
-    I_rural_full = I_rural_base * (1 + delta_HPSA)
-    income_delta = I_rural_full - C_urban
+    # Stakeholder flows (years 1..T); transfer at t = 0
+    hub_t = Rev - pay_ai
+    npv_hub = float(hub_t @ w) - transfer
+    npv_ai = float(AI_net @ w)
+    cons_t = Rev - C_AI                                   # payments and transfers cancel
+    npv_cons = float(cons_t @ w) + npv_cah_pre
+    # Alternative valuations of the consolidated system
+    npv_cons_econ = npv_cons - float(((F_r + F_u) * float(p["C_path"])) @ w)   # time at opportunity cost
+    npv_cons_displ = npv_cons - float(np.full_like(Rev_u, Rev_r) @ w)          # rural revenue displaced
 
-    AI_revenue = AI_payment_L1 + P_rural_AI
-    AI_net     = AI_revenue - P_AI_cost
+    feas_AI = npv_ai >= -1e-6                              # contract-period (PV) break-even
+    feas_AI_annual = bool(np.all(AI_net >= -1e-6))         # covered in every year
+    feas_rural = (x_r > 0) and (rural_margin >= -1e-9)
+    feas_infra = npv_cah >= -1e-6
+    feas_hub = npv_hub >= -1e-6
+    feas_all = feas_AI and feas_rural and feas_infra and feas_hub
+    feas_cov = coverage >= 1 - 1e-9
 
-    net_infra = C_infra - (C_infra * R_CAH_cap) - G_federal
-
-    feas_AI     = AI_payment_L1 >= P_AI_cost
-    feas_income = I_rural_full  >= C_urban
-    feas_infra  = net_infra     <= 0
-    feas_all    = feas_AI and feas_income and feas_infra
-
-    obj_hospital    = hospital_gain / 1e6
-    obj_pathologist = income_delta  / 1e6
-    obj_AI          = AI_net        / 1e6
-    strategic_value = obj_hospital + obj_AI + obj_pathologist
-    path_nondecreasing = income_delta >= 0
-
+    eq = lambda x: float(np.asarray(x) @ w / a) if np.ndim(x) else float(x)   # PV-level annual equivalent
     return {
-        "R": R, "R_int": int(np.floor(R)),
-        "rural_capacity":     rural_capacity,
-        "rural_cases_served": rural_cases_served,
-        "capacity_binding":   capacity_binding,
-        "r_CAH_blended":      r_CAH,
-        "delta_revenue":      delta_revenue,
-        "AI_payment_L1":      AI_payment_L1,
-        "hospital_gain":      hospital_gain,
-        "I_rural_base":       I_rural_base,
-        "I_rural_full":       I_rural_full,
-        "income_delta":       income_delta,
-        "AI_net":             AI_net,
-        "AI_revenue":         AI_revenue,
-        "net_infra":          net_infra,
-        "feas_AI":            feas_AI,
-        "feas_income":        feas_income,
-        "feas_infra":         feas_infra,
-        "feas_all":           feas_all,
-        "path_nondecreasing": path_nondecreasing,
-        "obj_hospital":       obj_hospital,
-        "obj_pathologist":    obj_pathologist,
-        "obj_AI":             obj_AI,
-        "strategic_value":    strategic_value,
-        "obj_pareto":         strategic_value,
+        "alpha_eff": a_e, "K": al["K"], "R_fte": al["R_fte"], "x_rural": x_r,
+        "x_urban_t": x_u, "x_urban": eq(x_u), "idle": eq(al["idle_t"]),
+        "theta_equiv": eq(x_u) / (float(p["N"]) * c) if p["N"] > 0 else 0.0,
+        "D_urban_t": al["D_urban_t"], "coverage": coverage,
+        "F_rural": F_r, "F_urban": eq(F_u), "capacity_binding": al["K"] < float(p["V_rural"]),
+        "r_rural_blended": r_r, "r_urban_used": r_u,
+        "rev_urban_t": Rev_u, "rev_t": Rev,
+        "delta_rev_urban": eq(Rev_u), "rev_rural": Rev_r,
+        "SSC_t": SSC, "SSC": eq(SSC), "SSC_rural": SSC_r, "P_rural_paid": P_r,
+        "AI_revenue": eq(pay_ai), "AI_cost_t": C_AI, "AI_cost": eq(C_AI), "Q_processed": eq(Q),
+        "v_AI": v, "AI_net_t": AI_net, "AI_net": eq(AI_net),
+        "comp_rural": comp_r, "rural_net": rural_net, "rural_margin": rural_margin,
+        "scan_cost": cah_scan_cost(p, x_r), "grant": grant_amount(p),
+        "npv_cah_pre": npv_cah_pre, "transfer": transfer, "npv_cah": npv_cah,
+        "hub_t": hub_t, "hub_annual": eq(hub_t), "npv_hub": npv_hub, "npv_ai": npv_ai,
+        "cons_t": cons_t, "cons_annual": eq(cons_t), "npv_cons": npv_cons,
+        "npv_cons_econ": npv_cons_econ, "npv_cons_displ": npv_cons_displ,
+        "feas_AI": feas_AI, "feas_AI_annual": feas_AI_annual, "feas_rural": feas_rural,
+        "feas_infra": feas_infra, "feas_hub": feas_hub, "feas_all": feas_all,
+        "feas_cov": feas_cov, "feas_all_full": feas_all and feas_cov,
+        "feas_all_annual": feas_AI_annual and feas_rural and feas_infra and feas_hub,
     }
 
 
-def sample_params(rng):
-    p = dict(BASE)
+Q_REF = None
+Q_REF = reference_volume()
+
+
+def with_scenario(p, name):
+    q = dict(p); q.update(SCENARIOS[name]); return q
+
+
+def sample_params(rng, n):
+    draws = {}
     for key, spec in DISTRIBUTIONS.items():
-        d, *args = spec
+        d, *a = spec
         if d == "uniform":
-            p[key] = rng.uniform(args[0], args[1])
+            draws[key] = rng.uniform(a[0], a[1], n)
         elif d == "triangular":
-            p[key] = rng.triangular(args[0], args[1], args[2])
-        elif d == "normal":
-            p[key] = rng.normal(args[0], args[1])
-    return p
-
-
-# ── Component 1: Scenario Grid ───────────────────────────────────────────────
-def run_scenario_grid():
-    print("\n" + "─"*60)
-    print("Component 1: Scenario Grid  (α × φ × N)")
-    print("─"*60)
-    t0 = time.time()
-
-    records = []
-    for alpha, phi, N in itertools.product(GRID["alpha"], GRID["phi"], GRID["N"]):
-        p = dict(BASE); p["alpha"] = alpha; p["phi"] = phi; p["N"] = N
-        r = evaluate(p)
-        records.append({
-            "alpha": alpha, "phi": phi, "N": N,
-            "R_reallocated":     round(r["R"], 1),
-            "r_CAH_blended":     round(r["r_CAH_blended"], 2),
-            "delta_rev_M":       round(r["delta_revenue"] / 1e6, 2),
-            "AI_payment_M":      round(r["AI_payment_L1"] / 1e6, 2),
-            "hospital_gain_M":   round(r["hospital_gain"] / 1e6, 2),
-            "rural_income_k":    round(r["I_rural_full"] / 1e3, 1),
-            "rural_capacity":    round(r["rural_capacity"], 0),
-            "rural_served":      round(r["rural_cases_served"], 0),
-            "capacity_binds":    int(r["capacity_binding"]),
-            "income_delta_k":    round(r["income_delta"] / 1e3, 1),
-            "AI_net_M":          round(r["AI_net"] / 1e6, 2),
-            "net_infra_k":       round(r["net_infra"] / 1e3, 1),
-            "feas_AI":           r["feas_AI"],
-            "feas_income":       r["feas_income"],
-            "feas_infra":        r["feas_infra"],
-            "feas_all":          r["feas_all"],
-            "path_nondecr":      int(r["path_nondecreasing"]),
-            "strategic_value_M": round(r["strategic_value"], 3),
-        })
-
-    df = pd.DataFrame(records)
-    df.to_csv(os.path.join(OUTPUT_DIR, "scenario_grid.csv"), index=False)
-
-    total = len(df); n_feas = df["feas_all"].sum()
-    print(f"  Scenarios: {total}  |  Fully feasible: {n_feas} ({100*n_feas/total:.1f}%)")
-    n_bind = int(df["capacity_binds"].sum())
-    print(f"  Capacity constraint binds in {n_bind}/{total} scenarios ({100*n_bind/total:.1f}%)")
-
-    alphas = GRID["alpha"]; phis = GRID["phi"]; N_vals = GRID["N"]
-    n_cols = 3; n_rows = int(np.ceil(len(N_vals) / n_cols))
-
-    # Greyscale: white = all fail, light grey = 1/3, mid grey = 2/3, dark = fully feasible
-    cmap = mcolors.LinearSegmentedColormap.from_list(
-        "gs_feas", [GS["very_light"], GS["mid_light"], GS["mid"], GS["dark"]], N=4)
-
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5*n_cols, 4*n_rows),
-                             constrained_layout=True)
-    axes = axes.flatten()
-
-    for idx, N_val in enumerate(N_vals):
-        ax = axes[idx]
-        sub = df[df["N"] == N_val]
-        matrix = np.zeros((len(alphas), len(phis)))
-        for i, a in enumerate(alphas):
-            for j, ph in enumerate(phis):
-                row = sub[(sub["alpha"] == a) & (sub["phi"] == ph)]
-                if len(row):
-                    r = row.iloc[0]
-                    matrix[i, j] = (int(r["feas_infra"]) +
-                                    int(r["feas_AI"]) +
-                                    int(r["feas_income"]))
-        ax.imshow(matrix, vmin=0, vmax=3, cmap=cmap, aspect="auto", origin="lower")
-        ax.set_xticks(range(len(phis)))
-        ax.set_xticklabels([f"{p:.2f}" for p in phis], fontsize=8)
-        ax.set_yticks(range(len(alphas)))
-        ax.set_yticklabels([f"{a:.2f}" for a in alphas], fontsize=8)
-        ax.set_xlabel(r"$\phi$ (SSC share)", fontsize=9)
-        ax.set_ylabel(r"$\alpha$ (efficiency multiplier)", fontsize=9)
-        ax.set_title(f"N = {N_val}", fontsize=9)
-        for i in range(len(alphas)):
-            for j in range(len(phis)):
-                row = sub[(sub["alpha"] == alphas[i]) & (sub["phi"] == phis[j])]
-                if len(row):
-                    val = row.iloc[0]["strategic_value_M"]
-                    # white text on dark cells, black on light
-                    n_feas_cell = int(row.iloc[0]["feas_infra"]) + int(row.iloc[0]["feas_AI"]) + int(row.iloc[0]["feas_income"])
-                    tc = GS["white"] if n_feas_cell >= 2 else GS["black"]
-                    ax.text(j, i, f"{val:.1f}", ha="center", va="center",
-                            fontsize=6.5, color=tc)
-
-    for k in range(len(N_vals), len(axes)):
-        axes[k].set_visible(False)
-
-    sm = plt.cm.ScalarMappable(cmap=cmap, norm=mcolors.Normalize(0, 3))
-    sm.set_array([])
-    cbar = fig.colorbar(sm, ax=axes[:len(N_vals)], shrink=0.6, pad=0.02)
-    cbar.set_ticks([0, 1, 2, 3])
-    cbar.set_ticklabels(["No conditions met", "1 of 3", "2 of 3", "Fully feasible"])
-    cbar.ax.tick_params(labelsize=8)
-    cbar.set_label("Number of feasibility conditions satisfied", fontsize=8)
-
-    fig.savefig(os.path.join(OUTPUT_DIR, "scenario_heatmap.png"),
-                dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print("\n  Top 10 fully-feasible scenarios by strategic value ($M):")
-    top = (df[df["feas_all"]].sort_values("strategic_value_M", ascending=False).head(10)
-           [["alpha","phi","N","strategic_value_M","hospital_gain_M",
-             "rural_income_k","income_delta_k","AI_net_M","capacity_binds"]])
-    if len(top):
-        print(top.to_string(index=False))
-    print(f"\n  Saved: scenario_grid.csv, scenario_heatmap.png  [{time.time()-t0:.1f}s]")
-
-
-# ── Component 2: Optimizer ───────────────────────────────────────────────────
-def run_optimizer():
-    print("\n" + "─"*60)
-    print("Component 2: Optimizer  (breakeven + strategic-value frontier)")
-    print("─"*60)
-    t0 = time.time()
-
-    alpha_break_AI = 1 + BASE["P_AI_cost"] / (
-        BASE["phi"] * BASE["N"] * BASE["r_urban"] * BASE["V_base"])
-    r_cah_base    = blended_r_cah(BASE)
-    v_rural_break = BASE["C_urban"] / (r_cah_base * (1 + BASE["delta_HPSA"]))
-    R_base        = BASE["N"] * (1 - 1.0 / BASE["alpha"])
-    capacity_base = R_base * BASE["cases_per_FTE"]
-    r_cap_break   = 1 - BASE["G_federal"] / BASE["C_infra"]
-
-    print(f"\n  Min α for AI financing: α ≥ {alpha_break_AI:.3f}  "
-          f"(base={BASE['alpha']}, margin={BASE['alpha']-alpha_break_AI:.3f})")
-    print(f"  Min rural cases for income parity: {v_rural_break:,.0f}  "
-          f"(base demand={BASE['V_rural']:,}, capacity={capacity_base:,.0f})")
-    print(f"  Min R_CAH_cap for infra: {r_cap_break:.3f}  (base={BASE['R_CAH_cap']})")
-
-    breakeven_df = pd.DataFrame([
-        {"condition": "AI financing",  "parameter": "alpha",
-         "breakeven_value": round(alpha_break_AI, 4), "base_value": BASE["alpha"],
-         "margin_pct": round((BASE["alpha"]/alpha_break_AI - 1)*100, 1)},
-        {"condition": "Income parity", "parameter": "V_rural",
-         "breakeven_value": round(v_rural_break, 0), "base_value": BASE["V_rural"],
-         "margin_pct": round((BASE["V_rural"]/v_rural_break - 1)*100, 1)},
-        {"condition": "Infrastructure","parameter": "R_CAH_cap",
-         "breakeven_value": round(r_cap_break, 4), "base_value": BASE["R_CAH_cap"],
-         "margin_pct": round((BASE["R_CAH_cap"]/r_cap_break - 1)*100, 1)},
-    ])
-    breakeven_df.to_csv(os.path.join(OUTPUT_DIR, "breakeven_analysis.csv"), index=False)
-
-    FULL_BOUNDS = {
-        "alpha":   (1.15, 1.84),
-        "phi":     (0.05, 0.35),
-        "N":       (5.0, 100.0),
-        "V_rural": (1_000.0, 20_000.0),
-    }
-
-    def solve(target, active):
-        bounds = [FULL_BOUNDS[v] for v in active]
-        def objective(xz):
-            p = dict(BASE)
-            for v, val in zip(active, xz):
-                p[v] = val
-            r = evaluate(p)
-            penalty = 0.0
-            if not r["feas_AI"]:
-                penalty += abs(r["AI_payment_L1"] - p["P_AI_cost"]) / 1e6 * 10
-            if not r["feas_income"]:
-                penalty += abs(r["income_delta"]) / 1e6 * 10
-            if not r["feas_infra"]:
-                penalty += abs(r["net_infra"]) / 1e6 * 5
-            return -r[target] + penalty
-        res = differential_evolution(objective, bounds, seed=42,
-                                     maxiter=600, tol=1e-8, popsize=20,
-                                     mutation=(0.5, 1.5), recombination=0.9, workers=1)
+            draws[key] = rng.triangular(a[0], a[1], a[2], n)
+        elif d == "integer":
+            draws[key] = rng.integers(a[0], a[1] + 1, n)
+        elif d == "bernoulli":
+            draws[key] = (rng.uniform(0, 1, n) < a[0]).astype(int)
+        elif d == "truncnormal":
+            x = rng.normal(a[0], a[1], n); bad = x < a[2]
+            while bad.any():
+                x[bad] = rng.normal(a[0], a[1], bad.sum()); bad = x < a[2]
+            draws[key] = x
+    out = []
+    for i in range(n):
         p = dict(BASE)
-        for v, val in zip(active, res.x):
-            p[v] = val
-        return p, evaluate(p)
+        for k in draws:
+            p[k] = draws[k][i]
+        out.append(p)
+    return out
 
-    ALL_VARS = ["alpha", "phi", "N", "V_rural"]
-    results = []
-    for target, active, label in [
-            ("obj_hospital",    ALL_VARS,                   "Maximise hospital gain"),
-            ("obj_pathologist", ["alpha", "N", "V_rural"],  "Maximise pathologist income"),
-            ("strategic_value", ALL_VARS,                   "Maximise total strategic value")]:
-        print(f"\n  Optimising: {label}")
-        p, r = solve(target, active)
-        print(f"    α*={p['alpha']:.3f}  φ*={p['phi']:.3f}  "
-              f"N*={p['N']:.0f}  V_rural*={p['V_rural']:.0f}  "
-              f"served={r['rural_cases_served']:.0f}")
-        print(f"    Hospital=${r['hospital_gain']/1e6:.2f}M  "
-              f"Path Δ=${r['income_delta']/1e3:.0f}k  "
-              f"AI net=${r['AI_net']/1e6:.2f}M  Feasible={r['feas_all']}")
-        results.append({
-            "objective":       label,
-            "free_vars":       "|".join(active),
-            "alpha_star":      round(p["alpha"], 4),
-            "phi_star":        round(p["phi"], 4),
-            "N_star":          round(p["N"], 1),
-            "V_rural_star":    round(p["V_rural"], 0),
-            "rural_served":    round(r["rural_cases_served"], 0),
-            "hospital_gain_M": round(r["hospital_gain"] / 1e6, 3),
-            "income_delta_k":  round(r["income_delta"] / 1e3, 1),
-            "AI_net_M":        round(r["AI_net"] / 1e6, 3),
-            "strategic_value": round(r["strategic_value"], 3),
-            "feas_all":        r["feas_all"],
-        })
 
-    df_opt = pd.DataFrame(results)
-    df_opt.to_csv(os.path.join(OUTPUT_DIR, "optimizer_results.csv"), index=False)
+# ── Contract interval (analytical) and breakevens ────────────────────────────
+def phi_interval(p, lo=PHI_LO, hi=PHI_HI, annual=False, raw=False):
+    """Closed-form feasible phi interval [phi_min, phi_max] (zone of mutual benefit).
+    annual=False: vendor break-even over the contract period (PV); True: cost covered every year."""
+    r = evaluate(dict(p, phi=0.0)); w = disc(p)
+    C_t = r["AI_cost_t"]
+    if p["contract"] == "shared_all":
+        rev_t = r["rev_t"]
+        if rev_t @ w <= 0 or r["rev_rural"] <= 0:
+            return (np.nan, np.nan)
+        phi_min = (np.max(C_t / rev_t) if np.all(rev_t > 0) else np.inf) if annual else (C_t @ w) / (rev_t @ w)
+        phi_max = min(1 - r["transfer"] / (rev_t @ w), 1 - r["comp_rural"] / r["rev_rural"])
+    else:
+        ru_t = r["rev_urban_t"]; P_r = r["P_rural_paid"]
+        if ru_t @ w <= 0:
+            return (np.nan, np.nan)
+        phi_min = (np.max((C_t - P_r) / ru_t) if np.all(ru_t > 0) else np.inf) if annual \
+            else (C_t @ w - P_r * w.sum()) / (ru_t @ w)
+        phi_max = 1 - (r["transfer"] - (r["rev_rural"] - P_r) * w.sum()) / (ru_t @ w)
+    if raw:   # unclipped bounds, without the CAH / rural gating
+        return (float(phi_min), float(phi_max))
+    lo_f, hi_f = max(lo, phi_min), min(hi, phi_max)
+    if not (r["x_rural"] > 0 and r["feas_infra"]) or lo_f > hi_f + 1e-12:
+        return (np.nan, np.nan)
+    if p["contract"] == "flat_fee" and r["rural_margin"] < 0:
+        return (np.nan, np.nan)
+    return (lo_f, hi_f)
 
-    # ── Figure: two-panel trade-off plots ──────────────────────────────────
-    # Line styles and markers for greyscale differentiation
-    alpha_sweep  = [1.15, 1.25, 1.37, 1.50, 1.84]
-    line_styles  = ["-", "--", "-.", ":", (0,(3,1,1,1))]
-    markers      = ["o", "s", "^", "D", "v"]
-    grey_levels  = [GS["black"], GS["dark"], GS["mid_dark"], GS["mid"], GS["mid_light"]]
-    phi_sweep    = np.linspace(0.05, 0.35, 100)
 
-    fig, axes = plt.subplots(1, 2, figsize=(12, 5), constrained_layout=True)
+def contract_bounds(p):
+    """Unclipped negotiation bounds for one institution and every condition that does not depend on phi.
+    Returns phi_min (PV), phi_min (every year), phi_max, and the phi-independent gate:
+    rural service provided, CAH condition met, and (flat-fee contract) non-negative rural margin."""
+    r = evaluate(dict(p, phi=0.0))
+    lo_pv, hi = phi_interval(p, raw=True)
+    lo_an, _ = phi_interval(p, raw=True, annual=True)
+    gate = (r["x_rural"] > 0) and bool(r["feas_infra"])
+    if p["contract"] == "flat_fee":
+        gate = gate and r["rural_margin"] >= -1e-9
+    nanify = lambda v: float(v) if np.isfinite(v) else np.nan
+    return {"phi_min_PV": nanify(lo_pv), "phi_min_annual": nanify(lo_an), "phi_max": nanify(hi),
+            "gate": gate, "coverage": r["coverage"]}
 
-    # Panel A: hospital gain vs pathologist income delta across alpha levels
-    ax = axes[0]
-    for alpha_val, ls, mk, col in zip(alpha_sweep, line_styles, markers, grey_levels):
-        hv, pv, fv = [], [], []
-        for ph in phi_sweep:
-            p2 = dict(BASE); p2["alpha"] = alpha_val; p2["phi"] = ph
-            r2 = evaluate(p2)
-            hv.append(r2["hospital_gain"] / 1e6)
-            pv.append(r2["income_delta"]  / 1e3)
-            fv.append(r2["feas_all"])
-        hv = np.array(hv); pv = np.array(pv); fv = np.array(fv)
-        ax.plot(hv, pv, color=col, lw=1.5, ls=ls,
-                label=f"\u03b1 = {alpha_val}")
-        if fv.any():
-            ax.scatter(hv[fv], pv[fv], color=col, marker=mk, s=25, zorder=5)
 
-    ax.axhline(0, color=GS["black"], lw=1.0, ls="--", alpha=0.7,
-               label="Income parity threshold")
-    ax.set_xlabel("Hospital net gain ($M)", fontsize=9)
-    ax.set_ylabel("Pathologist income delta ($k)", fontsize=9)
-    ax.legend(fontsize=7, loc="lower right", title=r"$\alpha$ level")
+def negotiated(b, lo=PHI_LO_MC, hi=PHI_HI):
+    """Whether a feasible phi exists in [lo, hi] given contract_bounds() output."""
+    top = min(hi, b["phi_max"]) if np.isfinite(b["phi_max"]) else np.nan
+    ok = lambda m: bool(b["gate"] and np.isfinite(m) and np.isfinite(top) and max(lo, m) <= top + 1e-12)
+    pv, an = ok(b["phi_min_PV"]), ok(b["phi_min_annual"])
+    full = b["coverage"] >= 1 - 1e-9
+    width = (top - max(lo, b["phi_min_PV"])) if pv else np.nan
+    return {"neg": pv, "neg_annual": an, "neg_full": pv and full, "neg_annual_full": an and full, "width": width}
 
-    # Panel B: all three outcomes vs phi
-    ax2 = axes[1]
-    phi_fine = np.linspace(0.05, 0.35, 200)
-    hv2, av2, pv2, fv2 = [], [], [], []
-    for ph in phi_fine:
-        p2 = dict(BASE); p2["phi"] = ph
-        r2 = evaluate(p2)
-        hv2.append(r2["hospital_gain"] / 1e6)
-        av2.append(r2["AI_net"]        / 1e6)
-        pv2.append(r2["income_delta"]  / 1e3)
-        fv2.append(r2["feas_all"])
 
-    ax2.plot(phi_fine, hv2, color=GS["black"],    lw=2,   ls="-",
-             label="Hospital gain ($M)")
-    ax2.plot(phi_fine, av2, color=GS["mid_dark"], lw=2,   ls="--",
-             label="AI company net ($M)")
-    ax2.plot(phi_fine, [v/100 for v in pv2], color=GS["mid"], lw=1.5, ls="-.",
-             label="Pathologist delta ($100k)")
+def cah_npv_upper_bound(p):
+    """Proposition 1 bound (grant reduces basis): NPV_CAH <= -(1 - pay*m)[(C - G) + PV(O + S)]."""
+    rate, T = float(p["discount_rate"]), int(p["years"])
+    pay_m = float(p["cost_reimb"]) * (1 - float(p["sequestration"])) * float(p["medicare_share"])
+    C, _, O = infra(p); G = grant_amount(p); S = cah_scan_cost(p, allocate(p)["x_rural"])
+    return -(1 - pay_m) * ((C - G) + (O + S) * annuity(rate, T))
 
-    feas_phi = phi_fine[np.array(fv2)]
-    if len(feas_phi) > 1:
-        ax2.axvspan(feas_phi.min(), feas_phi.max(), alpha=0.12,
-                    color=GS["mid"], label="Jointly feasible \u03c6 range")
 
+def solve_phi(p, target, lo=PHI_LO, hi=PHI_HI):
+    """Numerical check of the analytical interval (differential evolution, hard constraints)."""
+    def cons(x):
+        r = evaluate(dict(p, phi=x[0]))
+        return np.array([r["npv_ai"], r["npv_hub"], r["rural_margin"], r["npv_cah"]])
+    res = differential_evolution(lambda x: -evaluate(dict(p, phi=x[0]))[target] / 1e6, [(lo, hi)],
+                                 constraints=(NonlinearConstraint(cons, 0, np.inf),), seed=SEED,
+                                 tol=1e-10, maxiter=300, polish=False)
+    r = evaluate(dict(p, phi=res.x[0]))
+    return (float(res.x[0]), r) if r["feas_all"] else (None, r)
+
+
+def min_hub_size(p, scenario="C_hub_financed", annual=False, Nmax=400):
+    q = with_scenario(p, scenario) if scenario else dict(p)
+    for N in range(5, Nmax + 1):
+        if np.isfinite(phi_interval(dict(q, N=N), annual=annual)[0]):
+            return N
+    return np.nan
+
+
+def breakevens(p=BASE):
+    p = dict(p); w = disc(p); a = w.sum()
+    r0 = evaluate(dict(p, phi=0.0)); al = allocate(p)
+    out = {"alpha_eff": al["alpha_eff"], "x_urban_equiv": r0["x_urban"], "theta_equiv": r0["theta_equiv"]}
+    lo_pv = phi_interval(dict(p), lo=0, hi=1)
+    rev_pv = r0["rev_t"] @ w; C_pv = r0["AI_cost_t"] @ w
+    if p["contract"] == "shared_all":
+        out["phi_star_PV"] = C_pv / rev_pv if rev_pv > 0 else np.inf
+        out["phi_star_annual"] = float(np.max(r0["AI_cost_t"] / r0["rev_t"])) if np.all(r0["rev_t"] > 0) else np.inf
+        # minimum billable services per accession for vendor PV break-even at base phi and at the ceiling
+        for ph, lab in [(p["phi"], "base_phi"), (PHI_HI, "phi_max")]:
+            out[f"s_star_{lab}"] = float(p["s_per_case"]) * C_pv / (ph * rev_pv) if rev_pv > 0 else np.inf
+            out[f"R_case_star_{lab}"] = out[f"s_star_{lab}"] * float(p["r_prof"])   # Medicare-rate $ / accession
+        out["max_vendor_cost_at_phi_max"] = PHI_HI * rev_pv / a          # PV-level $ / yr
+        out["max_variable_cost_per_case_at_phi_max"] = PHI_HI * rev_pv / a / r0["Q_processed"]
+    else:
+        out["phi_star_PV"] = (C_pv - r0["P_rural_paid"] * a) / (r0["rev_urban_t"] @ w)
+        out["phi_star_annual"] = np.nan
+    # minimum growth for vendor PV break-even (numerical; nan if capacity prevents it)
+    f = lambda g: evaluate(dict(p, g_growth=g, theta=None))["npv_ai"]
+    out["g_star"] = brentq(f, 0.0, 1.0) if p.get("theta") is None and f(0.0) < 0 < f(1.0) else np.nan
+    # minimum task-level alpha with unlimited urban demand (numerical)
+    fa = lambda x: evaluate(dict(p, alpha=x, theta=np.inf))["npv_ai"]
+    out["alpha_star_uncapped"] = brentq(fa, 1.0001, 50.0) if fa(1.0001) < 0 < fa(50.0) else np.nan
+    out["alpha_eff_star_uncapped"] = alpha_eff(dict(p, alpha=out["alpha_star_uncapped"])) \
+        if np.isfinite(out["alpha_star_uncapped"]) else np.nan
+    # same at the contract ceiling phi = 0.35
+    fb = lambda x: evaluate(dict(p, alpha=x, theta=np.inf, phi=PHI_HI))["npv_ai"]
+    out["alpha_star_uncapped_phi_max"] = brentq(fb, 1.0001, 50.0) if fb(1.0001) < 0 < fb(50.0) else np.nan
+    out["alpha_eff_star_uncapped_phi_max"] = alpha_eff(dict(p, alpha=out["alpha_star_uncapped_phi_max"])) \
+        if np.isfinite(out["alpha_star_uncapped_phi_max"]) else np.nan
+    # rural
+    cost_case = float(p["C_path"]) / (al["alpha_eff"] * float(p["cases_per_FTE"]))
+    s = float(p["s_per_case"]); r_r = blended_rate(p)
+    if p["contract"] == "shared_all":
+        out["r_rural_star"] = cost_case / (s * (1 - float(p["phi"])))
+        out["phi_max_rural"] = 1 - cost_case / (s * r_r)
+    # CAH
+    rate, T, L = float(p["discount_rate"]), int(p["years"]), int(p["life_years"])
+    pay = float(p["cost_reimb"]) * (1 - float(p["sequestration"]))
+    C, _, O = infra(p); G = grant_amount(p); basis = C - G if p["grant_reduces_basis"] else C
+    dep_pv = sum((basis / L) / (1 + rate) ** t for t in range(1, min(T, L) + 1))
+    run_pv = (O + cah_scan_cost(p, al["x_rural"])) * annuity(rate, T)
+    out["m_star"] = (C - G + run_pv) / (pay * (dep_pv + run_pv)) if dep_pv + run_pv > 0 else np.inf
+    out["cah_gap"] = -npv(cah_cashflows(dict(p, grant_program=False), al["x_rural"]), rate)
+    out["phi_min_PV"], out["phi_max"] = lo_pv
+    out["phi_min_PV_raw"], out["phi_max_raw"] = phi_interval(dict(p), raw=True)
+    out["phi_min_annual_raw"], _ = phi_interval(dict(p), raw=True, annual=True)
+    return out
+
+
+# ── Component 1: Scenario grid ───────────────────────────────────────────────
+def run_scenario_grid(out=OUTPUT_DIR, scenario="A_baseline", tag=""):
+    t0 = time.time(); recs = []
+    for alpha, phi, N in itertools.product(GRID["alpha"], GRID["phi"], GRID["N"]):
+        p = with_scenario(BASE, scenario); p.update(alpha=alpha, phi=phi, N=N)
+        r = evaluate(p)
+        recs.append({"scenario": scenario, "alpha": alpha, "phi": phi, "N": N,
+                     "K_cases": round(r["K"]), "x_rural": round(r["x_rural"]),
+                     "x_urban_equiv": round(r["x_urban"]), "coverage": round(r["coverage"], 3),
+                     "delta_rev_urban_M": round(r["delta_rev_urban"] / 1e6, 3),
+                     "rev_rural_M": round(r["rev_rural"] / 1e6, 3),
+                     "AI_net_M": round(r["AI_net"] / 1e6, 3), "rural_margin_k": round(r["rural_margin"] / 1e3, 1),
+                     "npv_cah_k": round(r["npv_cah"] / 1e3, 1), "npv_hub_M": round(r["npv_hub"] / 1e6, 3),
+                     "npv_ai_M": round(r["npv_ai"] / 1e6, 3), "npv_cons_M": round(r["npv_cons"] / 1e6, 3),
+                     "capacity_binds": int(r["capacity_binding"]),
+                     **{k: r[k] for k in ["feas_AI", "feas_AI_annual", "feas_rural", "feas_infra",
+                                          "feas_hub", "feas_all", "feas_all_full", "feas_all_annual"]}})
+    df = pd.DataFrame(recs)
+    df.to_csv(os.path.join(out, f"scenario_grid{tag}.csv"), index=False)
+    cmap = mcolors.LinearSegmentedColormap.from_list(
+        "gs", [GS["white"], GS["very_light"], GS["mid_light"], GS["mid"], GS["dark"]], N=5)
+    fig, axes = plt.subplots(2, 3, figsize=(15, 8), constrained_layout=True)
+    for ax, N_val in zip(axes.flatten(), GRID["N"]):
+        sub = df[df["N"] == N_val]; mat = np.zeros((6, 6)); val = np.zeros((6, 6))
+        for i, a_ in enumerate(GRID["alpha"]):
+            for j, ph in enumerate(GRID["phi"]):
+                row = sub[(sub["alpha"] == a_) & (sub["phi"] == ph)].iloc[0]
+                mat[i, j] = sum(int(row[k]) for k in ["feas_AI", "feas_rural", "feas_infra", "feas_hub"])
+                val[i, j] = row["npv_cons_M"]
+        ax.imshow(mat, vmin=0, vmax=4, cmap=cmap, aspect="auto", origin="lower")
+        ax.set_xticks(range(6)); ax.set_xticklabels([f"{x:.2f}" for x in GRID["phi"]], fontsize=8)
+        ax.set_yticks(range(6)); ax.set_yticklabels([f"{x:.2f}" for x in GRID["alpha"]], fontsize=8)
+        ax.set_xlabel(r"$\phi$ (revenue share)"); ax.set_ylabel(r"$\alpha$ (task-level speed-up)")
+        ax.set_title(f"N = {N_val}", fontsize=9)
+        for i in range(6):
+            for j in range(6):
+                ax.text(j, i, f"{val[i, j]:.1f}", ha="center", va="center", fontsize=6.5,
+                        color=GS["white"] if mat[i, j] >= 3 else GS["black"])
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=mcolors.Normalize(-0.5, 4.5)); sm.set_array([])
+    cb = fig.colorbar(sm, ax=axes, shrink=0.6, pad=0.02)
+    cb.set_ticks([0, 1, 2, 3, 4]); cb.set_ticklabels(["0 of 4", "1 of 4", "2 of 4", "3 of 4", "Jointly feasible"])
+    cb.set_label("Feasibility conditions satisfied (cell text: consolidated 5-yr NPV, $M)", fontsize=8)
+    fig.savefig(os.path.join(out, f"scenario_heatmap{tag}.png"), dpi=300, bbox_inches="tight"); plt.close()
+    print(f"  Grid [{scenario}]: joint {100*df.feas_all.mean():.1f}% | full coverage {100*df.feas_all_full.mean():.1f}% "
+          f"| annual {100*df.feas_all_annual.mean():.1f}% | AI(PV) {100*df.feas_AI.mean():.1f}% [{time.time()-t0:.1f}s]")
+    return df
+
+
+# ── Component 2: Breakevens, contract interval, structural analyses ──────────
+def run_optimizer(out=OUTPUT_DIR):
+    t0 = time.time(); rows = []
+    for sc in SCENARIOS:
+        p = with_scenario(BASE, sc); b = breakevens(p); r = evaluate(p)
+        rows.append({"scenario": sc, **{k: (round(v, 4) if np.isfinite(v) else v) for k, v in b.items()},
+                     "min_N_PV": min_hub_size(p, None), "min_N_annual": min_hub_size(p, None, annual=True),
+                     **{k: r[k] for k in ["feas_AI", "feas_AI_annual", "feas_rural", "feas_infra",
+                                          "feas_hub", "feas_all"]}})
+    be = pd.DataFrame(rows); be.to_csv(os.path.join(out, "breakeven_analysis.csv"), index=False)
+    print(be[["scenario", "phi_star_PV", "phi_star_annual", "min_N_PV", "min_N_annual", "cah_gap"]].to_string(index=False))
+
+    recs = []
+    for sc in SCENARIOS:
+        for N in GRID["N"]:
+            for alpha in GRID["alpha"]:
+                p = with_scenario(BASE, sc); p.update(N=N, alpha=alpha)
+                lo, hi = phi_interval(p); loa, hia = phi_interval(p, annual=True)
+                recs.append({"scenario": sc, "N": N, "alpha": alpha, "phi_min_PV": lo, "phi_max": hi,
+                             "phi_min_annual": loa, "phi_opt_hub": lo, "phi_opt_vendor": hi,
+                             "feasible_phi_exists": bool(np.isfinite(lo)),
+                             "feasible_phi_exists_annual": bool(np.isfinite(loa)),
+                             "npv_cons_M": round(evaluate(p)["npv_cons"] / 1e6, 3)})
+    df = pd.DataFrame(recs); df.to_csv(os.path.join(out, "optimizer_results.csv"), index=False)
+
+    # Vendor cost structure: minimum hub size vs fixed share; maximum sustainable cost
+    lam_rows = []
+    for lam in [1.0, 0.75, 0.5, 0.25, 0.0]:
+        q = dict(BASE, fixed_share=lam)
+        lam_rows.append({"fixed_share": lam, "min_N_C_PV": min_hub_size(q), "min_N_C_annual": min_hub_size(q, annual=True),
+                         "min_N_D_PV": min_hub_size(q, "D_unlimited_urban"),
+                         "phi_star_PV_base": breakevens(with_scenario(q, "C_hub_financed"))["phi_star_PV"]})
+    lam_df = pd.DataFrame(lam_rows); lam_df.to_csv(os.path.join(out, "vendor_cost_structure.csv"), index=False)
+    cap_rows = []
+    for N in [10, 20, 30, 50, 75, 100, 150]:
+        r = evaluate(with_scenario(dict(BASE, N=N), "C_hub_financed"))
+        rev_eq = r["delta_rev_urban"] + r["rev_rural"]
+        cap_rows.append({"N": N, "AI_enabled_revenue_M_per_yr": round(rev_eq / 1e6, 3),
+                         "max_sustainable_vendor_cost_M_per_yr_phi035": round(PHI_HI * rev_eq / 1e6, 3),
+                         "AI_processed_cases_per_yr": round(r["Q_processed"]),
+                         "max_sustainable_cost_per_processed_case_phi035": round(PHI_HI * rev_eq / r["Q_processed"], 2),
+                         "reference_cost_per_processed_case": round(BASE["P_AI_cost"] / Q_REF, 2)})
+    cap_df = pd.DataFrame(cap_rows); cap_df.to_csv(os.path.join(out, "max_sustainable_vendor_cost.csv"), index=False)
+    print(lam_df.to_string(index=False)); print(cap_df.to_string(index=False))
+
+    # One-at-a-time feasibility frontier: minimum hub size (scenario C) as each driver changes
+    fr = []
+    for prm, vals in [("s_per_case", [3, 4, 5, 6, 7, 8]), ("P_AI_cost", [750_000, 1_000_000, 1_500_000, 2_000_000, 2_500_000]),
+                      ("g_growth", [0.0, 0.01, 0.025, 0.04, 0.05]), ("alpha", [1.15, 1.37, 1.6, 1.84]),
+                      ("f_ai", [0.25, 0.5, 0.75, 1.0]), ("k_nonmed", [0.9, 1.2, 1.6, 2.12])]:
+        for v in vals:
+            q = dict(BASE, **{prm: v})
+            fr.append({"parameter": prm, "value": v, "min_N_C_PV": min_hub_size(q),
+                       "min_N_C_annual": min_hub_size(q, annual=True), "is_base": v == BASE[prm]})
+    fr_df = pd.DataFrame(fr); fr_df.to_csv(os.path.join(out, "feasibility_frontier.csv"), index=False)
+    print(fr_df.to_string(index=False))
+
+    # Figure
+    fig, axes = plt.subplots(1, 3, figsize=(17, 4.8), constrained_layout=True)
+    ax = axes[0]; Ns = np.arange(10, 161, 1)
+    for sc, col, lab in [("D_unlimited_urban", GS["mid_light"], "D (unlimited urban demand)"),
+                         ("C_hub_financed", GS["dark"], "C (annual growth-limited demand)")]:
+        lo_l, hi_l, pm = [], [], []
+        for Nv in Ns:
+            p = with_scenario(BASE, sc); p["N"] = int(Nv)
+            lo, hi = phi_interval(p); lo_l.append(lo); hi_l.append(hi)
+            pm.append(phi_interval(p, lo=0, hi=5)[0] if np.isfinite(phi_interval(p, lo=0, hi=5)[0]) else np.nan)
+        ax.fill_between(Ns, np.array(lo_l), np.array(hi_l), color=col, alpha=0.75, label=r"Feasible $\phi$, " + lab)
+        ax.plot(Ns, pm, color=col, lw=1.2, ls=":", label=r"$\phi_{\min}$ (PV), " + sc[0])
+    pa = [phi_interval(dict(with_scenario(BASE, "C_hub_financed"), N=int(Nv)), lo=0, hi=5, annual=True)[0] for Nv in Ns]
+    ax.plot(Ns, pa, color=GS["black"], lw=1.0, ls="--", label=r"$\phi_{\min}$ (every year), C")
+    ax.axvline(BASE["N"], color=GS["black"], lw=0.8, ls="-.", label="Base N")
+    ax.axhspan(PHI_LO, PHI_HI, color=GS["very_light"], zorder=0, label=r"Contract bounds $\phi\in[0.05, 0.35]$")
+    ax.set_ylim(0, 0.8); ax.set_xlabel("N (urban pathologist FTEs at the hub)"); ax.set_ylabel(r"$\phi$ (revenue share)")
+    ax.legend(fontsize=6.5, loc="upper right"); ax.set_title(r"(a) Feasible $\phi$ interval by hub size", fontsize=8)
+
+    ax2 = axes[1]; p0 = with_scenario(BASE, "C_hub_financed"); phis = np.linspace(PHI_LO, PHI_HI, 200)
+    R = [evaluate(dict(p0, phi=x)) for x in phis]
+    ax2.plot(phis, [r["npv_hub"] / 1e6 for r in R], color=GS["black"], lw=2, label="Hub NPV")
+    ax2.plot(phis, [r["npv_ai"] / 1e6 for r in R], color=GS["mid_dark"], lw=2, ls="--", label="AI vendor NPV")
+    ax2.plot(phis, [r["npv_cons"] / 1e6 for r in R], color=GS["mid"], lw=1.5, ls="-.", label=r"Consolidated NPV (invariant to $\phi$)")
     ax2.axhline(0, color=GS["mid_light"], lw=0.8, ls=":")
-    ax2.set_xlabel(r"$\phi$ (SSC share to AI company)", fontsize=9)
-    ax2.set_ylabel("Outcome ($M  or  $100k)", fontsize=9)
-    ax2.legend(fontsize=7)
+    ax2.set_xlabel(r"$\phi$ (revenue share to AI vendor)"); ax2.set_ylabel("5-year NPV ($M)")
+    ax2.set_title("(b) Base case (N = 30), scenario C", fontsize=8); ax2.legend(fontsize=7, loc="center right")
 
-    ax.text(0.04, 0.97, "(a)", transform=ax.transAxes,
-            fontsize=9, fontweight="bold", va="top")
-    ax2.text(0.04, 0.97, "(b)", transform=ax2.transAxes,
-             fontsize=9, fontweight="bold", va="top")
-
-    fig.savefig(os.path.join(OUTPUT_DIR, "optimizer_frontier.png"),
-                dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"\n  Saved: optimizer_results.csv, breakeven_analysis.csv, "
-          f"optimizer_frontier.png  [{time.time()-t0:.1f}s]")
+    ax3 = axes[2]
+    ax3.plot(lam_df.fixed_share, lam_df.min_N_C_PV, color=GS["black"], marker="o", lw=1.8, label="C, PV break-even")
+    ax3.plot(lam_df.fixed_share, lam_df.min_N_C_annual, color=GS["mid_dark"], marker="s", ls="--", lw=1.5, label="C, every-year coverage")
+    ax3.plot(lam_df.fixed_share, lam_df.min_N_D_PV, color=GS["mid"], marker="^", ls=":", lw=1.5, label="D, PV break-even")
+    ax3.set_ylim(0, 175)
+    for _, rr in lam_df.iterrows():
+        if not np.isfinite(rr.min_N_C_PV):
+            ax3.plot(rr.fixed_share, 8, marker="x", color=GS["black"], ms=7, ls="none")
+            ax3.annotate("no N ≤ 400\nfeasible (C)", (rr.fixed_share, 14), fontsize=6.5, ha="center", va="bottom")
+    ax3.set_xlabel("Fixed share of vendor cost at the reference hub"); ax3.set_ylabel("Minimum hub size N for a feasible contract")
+    ax3.set_xlim(1.05, -0.05); ax3.legend(fontsize=7); ax3.set_title("(c) Vendor cost structure: structural sensitivity (not empirical)", fontsize=8)
+    fig.savefig(os.path.join(out, "optimizer_frontier.png"), dpi=300, bbox_inches="tight"); plt.close()
+    print(f"  [{time.time()-t0:.1f}s]")
+    return be, df
 
 
 # ── Component 3: Sensitivity ─────────────────────────────────────────────────
-def run_sensitivity():
-    print("\n" + "─"*60)
-    print("Component 3: Sensitivity  (tornado chart)")
-    print("─"*60)
-    t0 = time.time()
+PARAM_LABELS = {
+    "alpha": r"$\alpha$ (task-level speed-up)", "f_ai": "AI-applicable workload share f",
+    "g_growth": "Urban accession growth g", "m_urban": "Medicare share (urban)",
+    "cost_per_slide": "CAH scanning cost / slide", "grant_awarded": "Grant awarded",
+    "phi": r"$\phi$ (revenue share)", "N": "N (urban pathologist FTEs)", "cases_per_FTE": "Cases per FTE (pre-AI)",
+    "s_per_case": "Billable services per accession", "V_rural": r"$V_{\mathrm{rural}}$ (rural demand)",
+    "r_prof": r"$r_{\mathrm{prof}}$ (Medicare PC rate)", "medicare_share": "Medicare share (CAH)",
+    "k_nonmed": "Non-Medicare rate ratio", "C_path": r"$C_{\mathrm{path}}$ (compensation/FTE)",
+    "P_AI_cost": r"$P_{\mathrm{AI}}$ (vendor cost)", "C_infra": r"$C_{\mathrm{infra}}$ (CAH capex)",
+    "om_frac": "Scanner service-contract fraction",
+}
 
-    N_SAMPLES = 10_000
-    rng = np.random.default_rng(42)
 
-    def dist_pct(spec, lo=0.10, hi=0.90):
-        d, *args = spec
-        if d == "uniform":
-            s = rng.uniform(args[0], args[1], N_SAMPLES)
-        elif d == "triangular":
-            s = rng.triangular(args[0], args[1], args[2], N_SAMPLES)
-        elif d == "normal":
-            s = rng.normal(args[0], args[1], N_SAMPLES)
-        else:
-            s = np.full(N_SAMPLES, args[0])
-        return float(np.percentile(s, lo*100)), float(np.percentile(s, hi*100))
+def pct_range(spec, rng, lo=10, hi=90, n=200_000):
+    d, *a = spec
+    if d == "uniform": x = rng.uniform(a[0], a[1], n)
+    elif d == "triangular": x = rng.triangular(a[0], a[1], a[2], n)
+    elif d == "integer": x = rng.integers(a[0], a[1] + 1, n)
+    else: x = rng.normal(a[0], a[1], n); x = x[x >= a[2]]
+    vlo, vhi = np.percentile(x, lo), np.percentile(x, hi)
+    if d == "integer": vlo, vhi = int(round(vlo)), int(round(vhi))
+    return vlo, vhi
 
-    base_r = evaluate(BASE)
-    targets = {
-        "Strategic value ($M)": "strategic_value",
-        "Hospital gain ($M)":   "obj_hospital",
-        "AI net ($M)":          "obj_AI",
-        "Pathologist income ($M)": "obj_pathologist",
-    }
-    PARAM_LABELS = {
-        "alpha":          r"$\alpha$ (efficiency multiplier)",
-        "phi":            r"$\phi$ (SSC share)",
-        "N":              "N (pathologist FTEs)",
-        "r_urban":        r"$r_{\mathrm{urban}}$ (Medicare rate, office)",
-        "V_base":         r"$V_{\mathrm{base}}$ (billable units per FTE)",
-        "cases_per_FTE":  "Cases per FTE (sign-outs)",
-        "C_urban":        r"$C_{\mathrm{urban}}$ (urban salary)",
-        "r_CAH_medicare": r"$r_{\mathrm{Medicare}}$ (CAH facility rate)",
-        "medicare_share": "Medicare payer share",
-        "V_rural":        r"$V_{\mathrm{rural}}$ (rural demand)",
-        "delta_HPSA":     r"$\delta_{\mathrm{HPSA}}$ (shortage bonus)",
-        "P_AI_cost":      r"$P_{\mathrm{AI}}$ (platform cost)",
-        "P_rural_AI":     r"$P_{\mathrm{rural,AI}}$ (rural deployment fee)",
-        "C_infra":        r"$C_{\mathrm{infra}}$ (infrastructure cost)",
-        "R_CAH_cap":      r"$R_{\mathrm{CAH,cap}}$ (capital reimbursement fraction)",
-        "G_federal":      r"$G_{\mathrm{federal}}$ (federal grants)",
-    }
 
-    records = []
-    for param, spec in DISTRIBUTIONS.items():
-        lo_val, hi_val = dist_pct(spec)
-        row = {"parameter": param, "lo_input": lo_val, "hi_input": hi_val}
-        for label, key in targets.items():
-            p_lo = dict(BASE); p_lo[param] = lo_val
-            p_hi = dict(BASE); p_hi[param] = hi_val
-            lo_out   = evaluate(p_lo)[key]
-            hi_out   = evaluate(p_hi)[key]
-            base_out = base_r[key]
-            row[f"{label}_lo"]    = round(lo_out,   4)
-            row[f"{label}_hi"]    = round(hi_out,   4)
-            row[f"{label}_base"]  = round(base_out, 4)
-            row[f"{label}_swing"] = round(abs(hi_out - lo_out), 4)
-        records.append(row)
-
-    df_sens = pd.DataFrame(records)
-    df_sens.to_csv(os.path.join(OUTPUT_DIR, "sensitivity_results.csv"), index=False)
-
-    panel_labels = ["(a)", "(b)", "(c)", "(d)"]
+def run_sensitivity(mc_df=None, out=OUTPUT_DIR):
+    t0 = time.time(); rng = np.random.default_rng(SEED); base_r = evaluate(BASE)
+    targets = {"Consolidated 5-yr NPV ($M)": ("npv_cons", 1e6), "Hub 5-yr NPV ($M)": ("npv_hub", 1e6),
+               "AI vendor 5-yr NPV ($M)": ("npv_ai", 1e6), "Rural staffing margin ($k/yr)": ("rural_margin", 1e3)}
+    recs = []
+    for prm, spec in DISTRIBUTIONS.items():
+        if spec[0] == "bernoulli":
+            continue
+        lo, hi = pct_range(spec, rng); row = {"parameter": prm, "lo_input": lo, "hi_input": hi}
+        for lab, (key, sc) in targets.items():
+            l = evaluate(dict(BASE, **{prm: lo}))[key] / sc; h = evaluate(dict(BASE, **{prm: hi}))[key] / sc
+            row[f"{lab}_lo"], row[f"{lab}_hi"] = round(l, 4), round(h, 4)
+            row[f"{lab}_base"] = round(base_r[key] / sc, 4); row[f"{lab}_swing"] = round(abs(h - l), 4)
+        recs.append(row)
+    ds = pd.DataFrame(recs); ds.to_csv(os.path.join(out, "sensitivity_results.csv"), index=False)
     fig, axes = plt.subplots(2, 2, figsize=(14, 11), constrained_layout=True)
-    axes = axes.flatten()
+    for ax, (lab, (key, sc)), pl in zip(axes.flatten(), targets.items(), ["(a)", "(b)", "(c)", "(d)"]):
+        b = base_r[key] / sc; sub = ds.sort_values(f"{lab}_swing")
+        for i, (_, r) in enumerate(sub.iterrows()):
+            for v in (r[f"{lab}_lo"], r[f"{lab}_hi"]):
+                ax.barh(i, v - b, left=b, height=0.6, edgecolor="none", color=GS["dark"] if v > b else GS["mid_light"])
+        ax.axvline(b, color=GS["black"], lw=1.2)
+        ax.set_yticks(range(len(sub))); ax.set_yticklabels([PARAM_LABELS[x] for x in sub.parameter], fontsize=7)
+        ax.set_xlabel(lab)
+        ax.legend(handles=[Patch(facecolor=GS["dark"], label="Increases outcome"),
+                           Patch(facecolor=GS["mid_light"], label="Decreases outcome")], fontsize=7, loc="lower right")
+        ax.text(0.02, 0.98, pl, transform=ax.transAxes, fontweight="bold", va="top")
+    fig.savefig(os.path.join(out, "tornado_chart.png"), dpi=300, bbox_inches="tight"); plt.close()
 
-    for ax_idx, (label, key) in enumerate(targets.items()):
-        ax = axes[ax_idx]
-        swing_col = f"{label}_swing"
-        lo_col    = f"{label}_lo"
-        hi_col    = f"{label}_hi"
-        base_val  = base_r[key]
+    # CAH NPV map
+    ms = np.linspace(0.15, 0.95, 60); cs = np.linspace(100_000, 700_000, 60)
+    fig2, axs = plt.subplots(1, 2, figsize=(11, 4.4), constrained_layout=True)
+    for ax, G, pl in [(axs[0], False, "(a) No grant (baseline)"),
+                      (axs[1], True, r"(b) Grant awarded, $G = C_{\mathrm{infra}}/1.15$, basis reduced")]:
+        Z = np.array([[evaluate(dict(BASE, C_infra=ci, medicare_share=m, grant_program=G))["npv_cah"] / 1e3
+                       for m in ms] for ci in cs])
+        lim = np.abs(Z).max()
+        im = ax.imshow(Z, origin="lower", aspect="auto", cmap="Greys_r", vmin=-lim, vmax=lim,
+                       extent=[ms[0], ms[-1], cs[0] / 1e3, cs[-1] / 1e3])
+        if (Z > 0).any() and (Z < 0).any():
+            ax.contour(ms, cs / 1e3, Z, levels=[0], colors=GS["black"], linewidths=1.5)
+        ax.axvline(BASE["medicare_share"], color=GS["black"], ls="--", lw=1)
+        ax.axhline(BASE["C_infra"] / 1e3, color=GS["black"], ls=":", lw=1)
+        ax.set_xlabel("Medicare share of CAH allowable cost"); ax.set_ylabel(r"$C_{\mathrm{infra}}$ (\$k)"); ax.set_title(pl, fontsize=9)
+        if (Z < 0).all():
+            ax.text(0.5, 0.06, "Negative everywhere", transform=ax.transAxes, ha="center", fontsize=7, color=GS["white"])
+        cb = plt.colorbar(im, ax=ax, shrink=0.85); cb.set_label("CAH 5-yr NPV ($k)", fontsize=8)
+    fig2.savefig(os.path.join(out, "infra_feasibility_heatmap.png"), dpi=300, bbox_inches="tight"); plt.close()
 
-        sub = (df_sens[["parameter", lo_col, hi_col, swing_col]]
-               .sort_values(swing_col, ascending=True))
-        params = [PARAM_LABELS.get(p, p) for p in sub["parameter"]]
-        y_pos  = np.arange(len(params))
-        lows   = sub[lo_col].values
-        highs  = sub[hi_col].values
+    # Two-way N x services per accession (scenario C)
+    Ns = np.arange(10, 201, 2); ss = np.linspace(1.5, 12, 85)
+    fig3, axs3 = plt.subplots(1, 2, figsize=(12, 4.6), constrained_layout=True)
+    for ax3, ph, pl in [(axs3[0], 0.25, r"(a) $\phi$ = 0.25"), (axs3[1], PHI_HI, r"(b) $\phi$ = 0.35 (contract ceiling)")]:
+        Z = np.array([[int(evaluate(dict(with_scenario(BASE, "C_hub_financed"), N=int(Nv), s_per_case=sv, phi=ph))["feas_AI"])
+                       + int(evaluate(dict(with_scenario(BASE, "C_hub_financed"), N=int(Nv), s_per_case=sv, phi=ph))["feas_all"])
+                       for Nv in Ns] for sv in ss])
+        cm3 = mcolors.ListedColormap([GS["very_light"], GS["mid_light"], GS["dark"]])
+        ax3.imshow(Z, origin="lower", aspect="auto", cmap=cm3, vmin=-0.5, vmax=2.5, extent=[Ns[0], Ns[-1], ss[0], ss[-1]])
+        ax3.axvline(BASE["N"], color=GS["black"], ls="--", lw=1); ax3.axhline(BASE["s_per_case"], color=GS["black"], ls=":", lw=1)
+        ax3.axhline(8.75, color=GS["black"], ls="-.", lw=1)
+        ax3.text(Ns[0] + 3, 8.85, "upper bound of MC range for s (8.75)", ha="left", va="bottom", fontsize=7,
+                 bbox=dict(facecolor=GS["white"], edgecolor="none", pad=1))
+        ax3.set_xlabel("N (urban pathologist FTEs at the hub)"); ax3.set_ylabel("Billable professional services per accession (s)")
+        ax3.set_title(pl + ", scenario C, other parameters at base", fontsize=8)
+        ax3.legend(handles=[Patch(facecolor=GS["very_light"], edgecolor=GS["mid"], label="Vendor break-even fails"),
+                            Patch(facecolor=GS["mid_light"], label="Vendor covered, another condition fails"),
+                            Patch(facecolor=GS["dark"], label="Jointly feasible")], fontsize=7, loc="upper right")
+    fig3.savefig(os.path.join(out, "two_way_N_services.png"), dpi=300, bbox_inches="tight"); plt.close()
 
-        for i in range(len(params)):
-            lo = lows[i]; hi = highs[i]
-            left  = min(lo, hi); right = max(lo, hi)
-            # Dark bar = direction that increases outcome; light = decreases
-            col_left  = GS["mid_light"] if lo < base_val else GS["dark"]
-            col_right = GS["dark"]      if hi > base_val else GS["mid_light"]
-            ax.barh(y_pos[i], left  - base_val, left=base_val,
-                    color=col_left,  height=0.6, alpha=0.9, edgecolor="none")
-            ax.barh(y_pos[i], right - base_val, left=base_val,
-                    color=col_right, height=0.6, alpha=0.9, edgecolor="none")
-
-        ax.axvline(base_val, color=GS["black"], lw=1.2, zorder=5)
-        ax.set_yticks(y_pos)
-        ax.set_yticklabels(params, fontsize=7)
-        ax.set_xlabel(label, fontsize=9)
-        ax.legend(
-            handles=[
-                Patch(facecolor=GS["dark"],      alpha=0.9, label="Increases outcome"),
-                Patch(facecolor=GS["mid_light"], alpha=0.9, label="Decreases outcome"),
-            ],
-            fontsize=7, loc="lower right"
-        )
-        ax.text(0.02, 0.98, panel_labels[ax_idx], transform=ax.transAxes,
-                fontsize=9, fontweight="bold", va="top")
-
-    fig.savefig(os.path.join(OUTPUT_DIR, "tornado_chart.png"),
-                dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print("  Top 5 parameters by strategic-value swing:")
-    top5 = df_sens.sort_values("Strategic value ($M)_swing", ascending=False).head(5)
-    for _, row in top5.iterrows():
-        print(f"    {PARAM_LABELS.get(row['parameter'], row['parameter']):<45} "
-              f"swing={row['Strategic value ($M)_swing']:.3f}")
-
-    # Infrastructure feasibility heatmap
-    r_cap_vals   = np.linspace(0.30, 0.95, 50)
-    c_infra_vals = np.linspace(100_000, 700_000, 50)
-    infra_matrix = np.zeros((len(c_infra_vals), len(r_cap_vals)))
-    for i, ci in enumerate(c_infra_vals):
-        for j, rc in enumerate(r_cap_vals):
-            p2 = dict(BASE); p2["C_infra"] = ci; p2["R_CAH_cap"] = rc
-            infra_matrix[i, j] = 1 if evaluate(p2)["feas_infra"] else 0
-
-    fig2, ax2 = plt.subplots(figsize=(7, 5), constrained_layout=True)
-    cmap_infra = mcolors.LinearSegmentedColormap.from_list(
-        "infra_gs", [GS["very_light"], GS["dark"]])
-    im = ax2.imshow(infra_matrix, origin="lower", aspect="auto", cmap=cmap_infra,
-                    extent=[r_cap_vals[0], r_cap_vals[-1],
-                            c_infra_vals[0]/1e3, c_infra_vals[-1]/1e3])
-    ax2.axvline(BASE["R_CAH_cap"], color=GS["black"], lw=1.5, ls="--",
-                label=f"Base $R_{{\\mathrm{{CAH,cap}}}}$ = {BASE['R_CAH_cap']}")
-    ax2.axhline(BASE["C_infra"]/1e3, color=GS["black"], lw=1.5, ls=":",
-                label=f"Base $C_{{\\mathrm{{infra}}}}$ = \${BASE['C_infra']/1e3:.0f}k")
-    ax2.set_xlabel(r"$R_{\mathrm{CAH,cap}}$ (CAH capital reimbursement fraction)",
-                   fontsize=9)
-    ax2.set_ylabel(r"$C_{\mathrm{infra}}$ — infrastructure cost (\$k)", fontsize=9)
-    ax2.legend(fontsize=8, loc="upper left")
-    cb = plt.colorbar(im, ax=ax2, shrink=0.8)
-    cb.set_ticks([0, 1])
-    cb.set_ticklabels(["Infeasible", "Feasible"])
-    cb.ax.tick_params(labelsize=8)
-
-    fig2.savefig(os.path.join(OUTPUT_DIR, "infra_feasibility_heatmap.png"),
-                 dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"  Saved: sensitivity_results.csv, tornado_chart.png, "
-          f"infra_feasibility_heatmap.png  [{time.time()-t0:.1f}s]")
+    if mc_df is not None:
+        rows = []
+        for prm in DISTRIBUTIONS:
+            rows.append({"parameter": prm,
+                         "spearman_npv_cons": round(spearmanr(mc_df[prm], mc_df["npv_cons_M"]).statistic, 3),
+                         "spearman_feas_AI": round(spearmanr(mc_df[prm], mc_df["feas_AI"]).statistic, 3),
+                         "spearman_feas_all_C": round(spearmanr(mc_df[prm], mc_df["feas_all_C"]).statistic, 3)})
+        pd.DataFrame(rows).sort_values("spearman_npv_cons", key=abs, ascending=False)\
+            .to_csv(os.path.join(out, "global_sensitivity_spearman.csv"), index=False)
+    top = ds.sort_values("Consolidated 5-yr NPV ($M)_swing", ascending=False).head(6)
+    print("  Top consolidated-NPV swings:", ", ".join(f"{r.parameter}={r['Consolidated 5-yr NPV ($M)_swing']:.2f}"
+                                                   for _, r in top.iterrows()), f"[{time.time()-t0:.1f}s]")
+    return ds
 
 
 # ── Component 4: Monte Carlo ─────────────────────────────────────────────────
-def run_monte_carlo():
-    print("\n" + "─"*60)
-    print("Component 4: Monte Carlo  (50,000 runs)")
-    print("─"*60)
-    t0 = time.time()
+FEAS_KEYS = ["feas_AI", "feas_AI_annual", "feas_rural", "feas_infra", "feas_hub", "feas_all",
+             "feas_all_full", "feas_all_annual"]
 
-    N_RUNS = 50_000
-    rng    = np.random.default_rng(42)
-    print(f"  Running {N_RUNS:,} simulations...")
 
-    records = []
-    for _ in range(N_RUNS):
-        p = sample_params(rng)
-        r = evaluate(p)
-        records.append({
-            "alpha":          p["alpha"],
-            "phi":            p["phi"],
-            "N":              p["N"],
-            "r_urban":        p["r_urban"],
-            "V_base":         p["V_base"],
-            "r_CAH_medicare": p["r_CAH_medicare"],
-            "medicare_share": p["medicare_share"],
-            "r_CAH_blended":  r["r_CAH_blended"],
-            "V_rural":        p["V_rural"],
-            "cases_per_FTE":  p["cases_per_FTE"],
-            "rural_capacity": r["rural_capacity"],
-            "rural_served":   r["rural_cases_served"],
-            "capacity_binds": int(r["capacity_binding"]),
-            "delta_rev_M":    r["delta_revenue"] / 1e6,
-            "AI_pay_M":       r["AI_payment_L1"] / 1e6,
-            "hosp_gain_M":    r["hospital_gain"]  / 1e6,
-            "path_inc_k":     r["I_rural_full"]   / 1e3,
-            "inc_delta_k":    r["income_delta"]   / 1e3,
-            "AI_net_M":       r["AI_net"]          / 1e6,
-            "net_infra_k":    r["net_infra"]       / 1e3,
-            "strategic_value": r["strategic_value"],
-            "feas_AI":        int(r["feas_AI"]),
-            "feas_income":    int(r["feas_income"]),
-            "feas_infra":     int(r["feas_infra"]),
-            "feas_all":       int(r["feas_all"]),
-        })
+def suffix(sc):
+    return "" if sc == "A_baseline" else "_" + sc[0]
 
-    df = pd.DataFrame(records)
-    df.to_csv(os.path.join(OUTPUT_DIR, "monte_carlo_results.csv"), index=False)
 
-    feas_rate = df["feas_all"].mean() * 100
-    print(f"  Feasibility: {feas_rate:.1f}%  |  "
-          f"AI:{df['feas_AI'].mean()*100:.1f}%  "
-          f"Income:{df['feas_income'].mean()*100:.1f}%  "
-          f"Infra:{df['feas_infra'].mean()*100:.1f}%")
-    print(f"  Capacity binds in {df['capacity_binds'].mean()*100:.1f}% of runs  |  "
-          f"Pathologist income non-decreasing in {(df['inc_delta_k']>=0).mean()*100:.1f}%")
+def run_monte_carlo(out=OUTPUT_DIR, n=N_MC):
+    t0 = time.time(); rng = np.random.default_rng(SEED); draws = sample_params(rng, n); recs = []
+    for p in draws:
+        row = {k: p[k] for k in DISTRIBUTIONS}
+        for sc in SCENARIOS:
+            r = evaluate(with_scenario(p, sc)); suf = suffix(sc)
+            if sc == "A_baseline":
+                row.update({"alpha_eff": r["alpha_eff"], "K": r["K"], "x_rural": r["x_rural"],
+                            "x_urban_equiv": r["x_urban"], "theta_equiv": r["theta_equiv"], "coverage": r["coverage"],
+                            "F_rural": r["F_rural"], "capacity_binds": int(r["capacity_binding"]),
+                            "delta_rev_urban_M": r["delta_rev_urban"] / 1e6, "rev_rural_M": r["rev_rural"] / 1e6,
+                            "SSC_M": r["SSC"] / 1e6, "AI_net_M": r["AI_net"] / 1e6,
+                            "rural_margin_k": r["rural_margin"] / 1e3, "npv_cah_k": r["npv_cah"] / 1e3,
+                            "npv_hub_M": r["npv_hub"] / 1e6, "npv_ai_M": r["npv_ai"] / 1e6,
+                            "npv_cons_M": r["npv_cons"] / 1e6, "npv_cons_econ_M": r["npv_cons_econ"] / 1e6,
+                            "npv_cons_displ_M": r["npv_cons_displ"] / 1e6})
+            for k in FEAS_KEYS:
+                row[k + suf] = int(r[k])
+            if sc != "A_baseline":
+                row["npv_hub_M" + suf] = r["npv_hub"] / 1e6
+            b = contract_bounds(with_scenario(p, sc))
+            for lab, lo_ in [("", PHI_LO_MC), ("_lo05", PHI_LO)]:
+                ng = negotiated(b, lo=lo_)
+                for k in ["neg", "neg_annual", "neg_full", "neg_annual_full"]:
+                    row[k + lab + suf] = int(ng[k])
+                if lab == "":
+                    row["width" + suf] = ng["width"]
+            row["phi_min_PV" + suf] = b["phi_min_PV"]; row["phi_min_annual" + suf] = b["phi_min_annual"]
+            row["phi_max" + suf] = b["phi_max"]; row["gate" + suf] = int(b["gate"])
+            row["feas_all_full_annual" + suf] = int(r["feas_all_annual"] and r["feas_cov"])
+        for sc in ["H_mixed_cost", "I_variable_cost"]:      # f_proc decoupled from f_ai (fixed at base 0.5)
+            q = with_scenario(dict(p, f_proc=BASE["f_ai"]), sc)
+            row["feas_all_fproc" + suffix(sc)] = int(evaluate(q)["feas_all"])
+            row["neg_fproc" + suffix(sc)] = int(negotiated(contract_bounds(q))["neg"])
+        rb = evaluate(with_scenario(dict(p, grant_awarded=1), "B_grant"))
+        row["feas_all_B_awarded"] = int(rb["feas_all"]); row["feas_infra_B_awarded"] = int(rb["feas_infra"])
+        recs.append(row)
+    df = pd.DataFrame(recs); df.to_csv(os.path.join(out, "monte_carlo_results.csv"), index=False)
 
-    # Summary table
-    pctiles = [5, 10, 25, 50, 75, 90, 95]
-    output_cols = {
-        "delta_rev_M":     "Incremental urban revenue ($M)",
-        "AI_pay_M":        "AI company SSC payment ($M)",
-        "hosp_gain_M":     "Hospital net gain ($M)",
-        "path_inc_k":      "Pathologist rural income ($k)",
-        "inc_delta_k":     "Pathologist income delta ($k)",
-        "AI_net_M":        "AI company net ($M)",
-        "net_infra_k":     "Net infrastructure cost ($k)",
-        "r_CAH_blended":   "Blended r_CAH ($/case)",
-        "strategic_value": "Strategic value ($M)",
-    }
-    lines = [
-        "Monte Carlo Summary — AI Pathology Reimbursement Model",
-        f"N={N_RUNS:,}  |  Feasibility: {feas_rate:.1f}%",
-        "Alpha: triangular(1.15, 1.37, 1.84) — Steiner 2020, Bogaerts 2024, Cantley 2024",
-        "Medicare payer mix: uniform(0.45, 0.75) — blended r_CAH computed per run",
-        "="*70,
-        f"{'Output':<40} " + " ".join(f"P{p:02d}" for p in pctiles),
-        "-"*70,
-    ]
-    for col, label in output_cols.items():
-        vals = [np.percentile(df[col], p) for p in pctiles]
-        lines.append(f"{label:<40} " + " ".join(f"{v:6.1f}" for v in vals))
+    summ = [{"scenario": sc, "label": SCENARIO_LABELS[sc],
+             **{k: round(100 * df[k + suffix(sc)].mean(), 1) for k in FEAS_KEYS}} for sc in SCENARIOS]
+    ds = pd.DataFrame(summ); ds.to_csv(os.path.join(out, "monte_carlo_feasibility.csv"), index=False)
 
-    summary = "\n".join(lines)
-    print("\n" + summary)
-    with open(os.path.join(OUTPUT_DIR, "monte_carlo_summary.txt"), "w") as f:
-        f.write(summary)
+    # Negotiated-contract feasibility (paired with random-contract feasibility on identical draws)
+    nrows = []
+    for sc in SCENARIOS:
+        u = suffix(sc); pct_ = lambda c: round(100 * df[c].mean(), 1)
+        nrows.append({"scenario": sc,
+                      "random_contract": pct_("feas_all" + u),
+                      "random_annual": pct_("feas_all_annual" + u),
+                      "random_full_coverage": pct_("feas_all_full" + u),
+                      "random_annual_full": pct_("feas_all_full_annual" + u),
+                      "negotiated": pct_("neg" + u),
+                      "negotiated_annual": pct_("neg_annual" + u),
+                      "negotiated_full_coverage": pct_("neg_full" + u),
+                      "negotiated_annual_full": pct_("neg_annual_full" + u),
+                      "negotiated_bounds_005": pct_("neg_lo05" + u),
+                      "negotiated_annual_bounds_005": pct_("neg_annual_lo05" + u),
+                      "gain_pp": round(100 * (df["neg" + u].mean() - df["feas_all" + u].mean()), 1),
+                      "gain_annual_pp": round(100 * (df["neg_annual" + u].mean() - df["feas_all_annual" + u].mean()), 1)})
+    nf = pd.DataFrame(nrows); nf.to_csv(os.path.join(out, "negotiated_feasibility.csv"), index=False)
+    drows = []
+    for sc in ["C_hub_financed", "D_unlimited_urban", "G_flat_fee", "H_mixed_cost", "I_variable_cost"]:
+        u = suffix(sc); g_ = df["gate" + u] == 1
+        for col, lab, mask in [("phi_min_PV" + u, "minimum vendor share (PV)", g_),
+                               ("phi_min_annual" + u, "minimum vendor share (every year)", g_),
+                               ("phi_max" + u, "maximum share payable by hub", g_),
+                               ("width" + u, "bargaining width, negotiated-feasible draws", df["neg" + u] == 1)]:
+            x = df.loc[mask, col].replace([np.inf, -np.inf], np.nan).dropna()
+            drows.append({"scenario": sc, "quantity": lab, "n": len(x),
+                          **{f"P{q}": (round(float(np.percentile(x, q)), 3) if len(x) else np.nan) for q in [5, 10, 25, 50, 75, 90, 95]},
+                          "share_le_0.35": round(100 * (x <= PHI_HI).mean(), 1) if len(x) else np.nan})
+    dd = pd.DataFrame(drows); dd.to_csv(os.path.join(out, "negotiated_distributions.csv"), index=False)
+    print(nf.to_string(index=False)); print(dd.to_string(index=False))
 
-    # Output distribution figure — 6 panels, greyscale histograms
-    plot_cols = [
-        ("hosp_gain_M",    "Hospital net gain ($M)"),
-        ("AI_net_M",       "AI company net ($M)"),
-        ("inc_delta_k",    "Pathologist income delta ($k)"),
-        ("strategic_value","Strategic value ($M)"),
-        ("delta_rev_M",    "Incremental urban revenue ($M)"),
-        ("net_infra_k",    "Net infrastructure cost ($k)"),
-    ]
-    panel_labels = ["(a)", "(b)", "(c)", "(d)", "(e)", "(f)"]
+    # Coverage requirement sensitivity, grant probability, s dependence, bound sensitivity
+    extra = []
+    for cmin in [0.0, 0.5, 0.75, 0.9, 1.0]:
+        extra.append({"analysis": "coverage_requirement", "setting": f"coverage >= {cmin}",
+                      "feas_C_pct": round(100 * ((df.feas_all_C == 1) & (df.coverage >= cmin - 1e-9)).mean(), 2)})
+    pB = df.feas_all_B_awarded.mean()
+    for lab, pr in [("FY2020 window 2 (86/534)", GRANT_P_WINDOWS[0]), ("FY2020 pooled (203/810)", GRANT_P_POOLED),
+                    ("FY2020 window 1 (117/276)", GRANT_P_WINDOWS[1]), ("grant certain", 1.0)]:
+        extra.append({"analysis": "grant_probability", "setting": f"{lab}: p = {pr:.3f}",
+                      "feas_C_pct": round(100 * pr * pB, 2)})
+    bins = [1.5, 3, 4, 5, 6, 7, 8.75]
+    for lo_, hi_ in zip(bins[:-1], bins[1:]):
+        m_ = (df.s_per_case >= lo_) & (df.s_per_case < hi_ + 1e-9)
+        extra.append({"analysis": "s_bin", "setting": f"s in [{lo_}, {hi_})", "feas_C_pct": round(100 * df.feas_all_C[m_].mean(), 2)})
+    for lab, m_ in [("s <= 5", df.s_per_case <= 5), ("s in [3, 7]", df.s_per_case.between(3, 7)),
+                    ("s > 5", df.s_per_case > 5), ("P_AI <= 1.5M", df.P_AI_cost <= 1.5e6),
+                    ("phi <= 0.30", df.phi <= 0.30), ("capacity not binding", df.capacity_binds == 0),
+                    ("f >= 0.5", df.f_ai >= 0.5)]:
+        extra.append({"analysis": "conditional_bounds", "setting": lab, "feas_C_pct": round(100 * df.feas_all_C[m_].mean(), 2)})
+    feasC = df[df.feas_all_C == 1]
+    extra.append({"analysis": "upper_tail", "setting": "share of C-feasible draws with s > 5",
+                  "feas_C_pct": round(100 * (feasC.s_per_case > 5).mean(), 2) if len(feasC) else np.nan})
+    extra.append({"analysis": "upper_tail", "setting": "share of C-feasible draws with s > 7",
+                  "feas_C_pct": round(100 * (feasC.s_per_case > 7).mean(), 2) if len(feasC) else np.nan})
+    for sc in ["H_mixed_cost", "I_variable_cost"]:
+        u = suffix(sc)
+        extra.append({"analysis": "f_proc_decoupled", "setting": f"{sc}: random contract, f_proc = 0.5 vs f_proc = f",
+                      "feas_C_pct": round(100 * df["feas_all_fproc" + u].mean(), 2)})
+        extra.append({"analysis": "f_proc_decoupled", "setting": f"{sc}: negotiated, f_proc = 0.5 vs f_proc = f",
+                      "feas_C_pct": round(100 * df["neg_fproc" + u].mean(), 2)})
+    for lab, m_ in [("s <= 5", df.s_per_case <= 5), ("P_AI <= 1.5M", df.P_AI_cost <= 1.5e6), ("N >= 45", df.N >= 45)]:
+        extra.append({"analysis": "conditional_bounds_negotiated", "setting": lab, "feas_C_pct": round(100 * df.neg_C[m_].mean(), 2)})
+    for sc in ["C_hub_financed", "D_unlimited_urban", "G_flat_fee", "I_variable_cost"]:   # contract ceiling (design choice)
+        u = suffix(sc); g_ = df["gate" + u] == 1
+        for hi_ in [0.35, 0.50, 1.0]:
+            for crit in ["phi_min_PV", "phi_min_annual"]:
+                ok_ = g_ & (np.maximum(PHI_LO_MC, df[crit + u]) <= np.minimum(hi_, df["phi_max" + u]) + 1e-12)
+                extra.append({"analysis": "ceiling_sensitivity_negotiated",
+                              "setting": f"{sc}: ceiling {hi_:.2f}, {'PV' if crit == 'phi_min_PV' else 'every year'}",
+                              "feas_C_pct": round(100 * ok_.mean(), 2)})
+    negC = df[df.neg_C == 1]
+    for thr in [5, 7]:
+        extra.append({"analysis": "upper_tail_negotiated", "setting": f"share of negotiated-feasible C draws with s > {thr}",
+                      "feas_C_pct": round(100 * (negC.s_per_case > thr).mean(), 2) if len(negC) else np.nan})
+    ex = pd.DataFrame(extra); ex.to_csv(os.path.join(out, "monte_carlo_supplementary.csv"), index=False)
 
+    pct = [5, 10, 25, 50, 75, 90, 95]
+    cols = {"delta_rev_urban_M": "Incremental urban prof. revenue ($M/yr, PV-equiv.)",
+            "rev_rural_M": "Rural prof. revenue ($M/yr)", "AI_net_M": "AI vendor net ($M/yr, PV-equiv.)",
+            "rural_margin_k": "Rural staffing margin ($k/yr)", "npv_cah_k": "CAH 5-yr NPV, no grant ($k)",
+            "npv_hub_M": "Hub 5-yr NPV ($M)", "npv_ai_M": "AI vendor 5-yr NPV ($M)",
+            "npv_cons_M": "Consolidated 5-yr NPV ($M)", "npv_cons_econ_M": "Consolidated NPV, time at cost ($M)",
+            "npv_cons_displ_M": "Consolidated NPV, rural displaced ($M)", "coverage": "Rural coverage x_r/V_rural"}
+    lines = ["Monte Carlo summary: BusPath model v6", f"N={n:,} draws, seed={SEED}. Percentages = share of the ASSUMED",
+             "parameter space, not a probability of real-world success.", "=" * 100,
+             "Feasibility (%) by scenario (random contract, phi ~ U(0.15, 0.35)):", ds.drop(columns="label").to_string(index=False), "",
+             "Negotiated-contract feasibility (%), identical draws:", nf.to_string(index=False), "",
+             "Negotiation bounds (scenario-specific):", dd.to_string(index=False), "",
+             ex.to_string(index=False), "",
+             f"Capacity binds (K < V_rural) in {100*df.capacity_binds.mean():.1f}% of draws", "=" * 100,
+             f"{'Output (scenario A)':<52}" + "".join(f"{'P'+str(q):>9}" for q in pct), "-" * 100]
+    for c, lab in cols.items():
+        lines.append(f"{lab:<52}" + "".join(f"{np.percentile(df[c], q):9.2f}" for q in pct))
+    if len(feasC):
+        lines += ["", f"Scenario C feasible subset ({len(feasC):,} draws) medians: alpha={feasC.alpha.median():.3f} "
+                  f"f={feasC.f_ai.median():.3f} phi={feasC.phi.median():.3f} N={feasC.N.median():.0f} "
+                  f"s={feasC.s_per_case.median():.2f} P_AI={feasC.P_AI_cost.median()/1e6:.2f}M"]
+    txt = "\n".join(lines); print(txt); open(os.path.join(out, "monte_carlo_summary.txt"), "w").write(txt)
+
+    plot_cols = [("npv_hub_M", "Hub 5-yr NPV ($M)"), ("npv_ai_M", "AI vendor 5-yr NPV ($M)"),
+                 ("rural_margin_k", "Rural staffing margin ($k/yr)"), ("npv_cons_M", "Consolidated 5-yr NPV ($M)"),
+                 ("delta_rev_urban_M", "Incremental urban revenue ($M/yr, PV-equiv.)"), ("npv_cah_k", "CAH 5-yr NPV, no grant ($k)")]
     fig, axes = plt.subplots(2, 3, figsize=(13, 7), constrained_layout=True)
-    axes = axes.flatten()
-    for idx, (col, label) in enumerate(plot_cols):
-        ax = axes[idx]
-        data = df[col]
-        ax.hist(data, bins=80, color=GS["mid"], alpha=0.85,
-                edgecolor="none", density=True)
-        for pct, ls, lw in [(5, ":", 0.9), (50, "-", 1.2), (95, ":", 0.9)]:
-            v = np.percentile(data, pct)
-            ax.axvline(v, color=GS["black"], lw=lw, ls=ls)
-            ax.text(v, ax.get_ylim()[1]*0.03, f"P{pct}\n{v:.1f}",
-                    fontsize=6, ha="center", va="bottom", color=GS["black"])
+    for ax, (c, lab), pl in zip(axes.flatten(), plot_cols, "abcdef"):
+        d = df[c]; ax.hist(d, bins=80, color=GS["mid"], density=True, edgecolor="none")
+        for q, ls, lw in [(5, ":", 0.9), (50, "-", 1.2), (95, ":", 0.9)]:
+            v = np.percentile(d, q); ax.axvline(v, color=GS["black"], lw=lw, ls=ls)
+            ax.text(v, ax.get_ylim()[1] * 0.03, f"P{q}\n{v:.1f}", fontsize=6, ha="center")
         ax.axvline(0, color=GS["black"], lw=0.8, ls="--", alpha=0.6)
-        ax.set_xlabel(label, fontsize=8)
-        ax.set_ylabel("Density", fontsize=8)
-        ax.text(0.03, 0.97, panel_labels[idx], transform=ax.transAxes,
-                fontsize=9, fontweight="bold", va="top")
-        ax.text(0.97, 0.97,
-                f"mean={data.mean():.1f}\nstd={data.std():.1f}",
-                transform=ax.transAxes, fontsize=7, ha="right", va="top",
-                bbox=dict(boxstyle="round,pad=0.3", facecolor=GS["white"],
-                          edgecolor=GS["mid_light"], alpha=0.9))
+        ax.set_xlabel(lab, fontsize=8); ax.set_ylabel("Density", fontsize=8)
+        ax.text(0.03, 0.97, f"({pl})", transform=ax.transAxes, fontweight="bold", va="top")
+        ax.text(0.97, 0.97, f"mean={d.mean():.1f}\nstd={d.std():.1f}", transform=ax.transAxes, fontsize=7, ha="right", va="top",
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor=GS["mid_light"]))
+    fig.savefig(os.path.join(out, "monte_carlo_distributions.png"), dpi=300, bbox_inches="tight"); plt.close()
 
-    fig.savefig(os.path.join(OUTPUT_DIR, "monte_carlo_distributions.png"),
-                dpi=300, bbox_inches="tight")
-    plt.close()
+    fig2, axes2 = plt.subplots(1, 4, figsize=(14, 3.5), constrained_layout=True)
+    for ax, (prm, lab), pl in zip(axes2, [("alpha_eff", r"$\alpha_{\mathrm{eff}}$ (department level)"), ("phi", r"$\phi$"),
+                                          ("N", "N"), ("s_per_case", "Billable services per accession")], "abcd"):
+        ax.hist(df[prm], bins=40, color=GS["mid_light"], density=True, alpha=0.6, label="All draws")
+        if len(feasC) > 10:
+            ax.hist(feasC[prm], bins=40, color=GS["dark"], density=True, histtype="step", lw=1.2, label="Jointly feasible (C)")
+        ax.set_xlabel(lab); ax.set_ylabel("Density", fontsize=8); ax.legend(fontsize=6)
+        ax.text(0.04, 0.97, f"({pl})", transform=ax.transAxes, fontweight="bold", va="top")
+    fig2.savefig(os.path.join(out, "monte_carlo_conditional.png"), dpi=300, bbox_inches="tight"); plt.close()
 
-    # Conditional distributions: all runs vs feasible-only subset
-    feas_df = df[df["feas_all"] == 1]
-    fig2, axes2 = plt.subplots(1, 3, figsize=(11, 3.5), constrained_layout=True)
-    cond_labels = ["(a)", "(b)", "(c)"]
-    param_xlabels = [r"$\alpha$", r"$\phi$", "N"]
-    for idx, (ax2, (param, lab)) in enumerate(
-            zip(axes2, [("alpha", r"$\alpha$"),
-                        ("phi",   r"$\phi$"),
-                        ("N",     "N")])):
-        ax2.hist(df[param], bins=40, alpha=0.55, color=GS["mid_light"],
-                 label="All runs", density=True, edgecolor="none")
-        if len(feas_df) > 10:
-            ax2.hist(feas_df[param], bins=40, alpha=0.75, color=GS["dark"],
-                     label="Feasible subset", density=True,
-                     histtype="step", linewidth=1.2)
-        ax2.set_xlabel(lab, fontsize=9)
-        ax2.set_ylabel("Density", fontsize=8)
-        ax2.legend(fontsize=7)
-        ax2.text(0.04, 0.97, cond_labels[idx], transform=ax2.transAxes,
-                 fontsize=9, fontweight="bold", va="top")
-
-    if len(feas_df) > 10:
-        print(f"\n  Feasible subset ({len(feas_df):,} runs):")
-        print(f"    Median α={feas_df['alpha'].median():.3f}  "
-              f"φ={feas_df['phi'].median():.3f}  "
-              f"N={feas_df['N'].median():.0f}  "
-              f"r_CAH=${feas_df['r_CAH_blended'].median():.2f}")
-
-    fig2.savefig(os.path.join(OUTPUT_DIR, "monte_carlo_conditional.png"),
-                 dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"\n  Saved: monte_carlo_results.csv, monte_carlo_summary.txt, "
-          f"monte_carlo_distributions.png, monte_carlo_conditional.png  "
-          f"[{time.time()-t0:.1f}s]")
-
-
-# ── Component 5: NPV ─────────────────────────────────────────────────────────
-def run_npv():
-    print("\n" + "─"*60)
-    print("Component 5: NPV Analysis  (5-year, 5% discount rate)")
-    print("─"*60)
-    t0 = time.time()
-
-    DISCOUNT = BASE["discount_rate"]
-    YEARS    = BASE["years"]
-    r        = evaluate(BASE)
-
-    def npv(annual_cashflow, upfront_cost, discount=DISCOUNT, years=YEARS):
-        pv = sum(annual_cashflow / (1 + discount)**t for t in range(1, years + 1))
-        return pv - upfront_cost
-
-    hosp_upfront = BASE["C_infra"] * (1 - BASE["R_CAH_cap"]) - BASE["G_federal"]
-    hosp_annual  = r["hospital_gain"]
-    hosp_npv     = npv(hosp_annual, max(hosp_upfront, 0))
-
-    ai_upfront = 0.0
-    ai_annual  = r["AI_payment_L1"] + BASE["P_rural_AI"] - BASE["P_AI_cost"]
-    ai_npv     = npv(ai_annual, ai_upfront)
-
-    path_annual = r["income_delta"]
-    path_npv    = npv(path_annual, 0)
-
-    print(f"\n  Base case 5-year NPV (discount rate={DISCOUNT*100:.0f}%):")
-    print(f"    Hospital NPV    : ${hosp_npv/1e6:.2f}M")
-    print(f"    AI company NPV  : ${ai_npv/1e6:.2f}M")
-    print(f"    Pathologist NPV : ${path_npv/1e3:.0f}k")
-    print(f"    Joint NPV       : ${(hosp_npv + ai_npv)/1e6:.2f}M")
-
-    discount_rates = [0.03, 0.05, 0.07, 0.10]
-    horizons       = [3, 5, 7, 10]
-
-    npv_records = []
-    for dr in discount_rates:
-        for yr in horizons:
-            hn = npv(hosp_annual, max(hosp_upfront, 0), dr, yr)
-            an = npv(ai_annual,   ai_upfront,            dr, yr)
-            pn = npv(path_annual, 0,                     dr, yr)
-            npv_records.append({
-                "discount_rate":      dr, "years": yr,
-                "hospital_npv_M":     round(hn / 1e6, 2),
-                "ai_npv_M":           round(an / 1e6, 2),
-                "pathologist_npv_k":  round(pn / 1e3, 0),
-                "joint_npv_M":        round((hn + an) / 1e6, 2),
-                "hospital_positive":  hn > 0,
-                "ai_positive":        an > 0,
-                "all_positive":       hn > 0 and an > 0 and pn > 0,
-            })
-
-    df_npv = pd.DataFrame(npv_records)
-    df_npv.to_csv(os.path.join(OUTPUT_DIR, "npv_analysis.csv"), index=False)
-
-    # Heatmap: greyscale, no embedded title
-    fig, axes = plt.subplots(1, 3, figsize=(13, 4), constrained_layout=True)
-    panel_labels = ["(a) Hospital NPV ($M)",
-                    "(b) AI company NPV ($M)",
-                    "(c) Joint NPV ($M)"]
-    for ax_idx, (col, plabel) in enumerate([
-        ("hospital_npv_M", panel_labels[0]),
-        ("ai_npv_M",       panel_labels[1]),
-        ("joint_npv_M",    panel_labels[2]),
-    ]):
-        pivot = df_npv.pivot(index="discount_rate", columns="years", values=col)
-        vmin  = pivot.values.min(); vmax = pivot.values.max()
-        cmap_npv = mcolors.LinearSegmentedColormap.from_list(
-            "npv_gs", [GS["very_light"], GS["dark"]])
-        im = axes[ax_idx].imshow(pivot.values, cmap=cmap_npv, aspect="auto",
-                                  origin="lower", vmin=vmin, vmax=vmax)
-        axes[ax_idx].set_xticks(range(len(horizons)))
-        axes[ax_idx].set_xticklabels([f"{y}yr" for y in horizons])
-        axes[ax_idx].set_yticks(range(len(discount_rates)))
-        axes[ax_idx].set_yticklabels([f"{d*100:.0f}%" for d in discount_rates])
-        axes[ax_idx].set_xlabel("Time horizon", fontsize=9)
-        axes[ax_idx].set_ylabel("Discount rate", fontsize=9)
-        axes[ax_idx].set_title(plabel, fontsize=9)
-        cb = plt.colorbar(im, ax=axes[ax_idx], shrink=0.85)
-        cb.ax.tick_params(labelsize=8)
-        for i in range(len(discount_rates)):
-            for j in range(len(horizons)):
-                tc = GS["white"] if pivot.values[i,j] > (vmin + 0.6*(vmax-vmin)) else GS["black"]
-                axes[ax_idx].text(j, i, f"{pivot.values[i,j]:.1f}",
-                                   ha="center", va="center", fontsize=8, color=tc)
-
-    fig.savefig(os.path.join(OUTPUT_DIR, "npv_analysis.png"),
-                dpi=300, bbox_inches="tight")
-    plt.close()
-
-    # Cumulative cashflow — two series, greyscale lines
-    fig2, ax2 = plt.subplots(figsize=(8, 4.5), constrained_layout=True)
-    t_vals = np.arange(0, YEARS + 1)
-    line_specs = [
-        ("Hospital",   hosp_annual, max(hosp_upfront, 0), GS["black"],    "-",  "o"),
-        ("AI company", ai_annual,   ai_upfront,           GS["mid_dark"], "--", "s"),
-    ]
-    for party, annual, upfront, col, ls, mk in line_specs:
-        cum = [-upfront] + [
-            -upfront + sum(annual / (1 + DISCOUNT)**t for t in range(1, yr + 1))
-            for yr in range(1, YEARS + 1)
-        ]
-        ax2.plot(t_vals, [c / 1e6 for c in cum], color=col, lw=2.2,
-                 ls=ls, label=party)
-        ax2.scatter(t_vals, [c / 1e6 for c in cum], color=col,
-                    marker=mk, s=40, zorder=5)
-
-    ax2.axhline(0, color=GS["mid_light"], lw=0.8, ls=":")
-    ax2.set_xlabel("Year", fontsize=9)
-    ax2.set_ylabel("Cumulative discounted cashflow ($M)", fontsize=9)
-    ax2.set_xticks(t_vals)
-    ax2.legend(fontsize=8)
-
-    fig2.savefig(os.path.join(OUTPUT_DIR, "npv_cumulative.png"),
-                 dpi=300, bbox_inches="tight")
-    plt.close()
-
-    print(f"\n  Saved: npv_analysis.csv, npv_analysis.png, "
-          f"npv_cumulative.png  [{time.time()-t0:.1f}s]")
+    fig3, (a1, a2) = plt.subplots(1, 2, figsize=(12, 4.2), constrained_layout=True)
+    g_ = df.gate_C == 1
+    bins_ = np.linspace(-0.05, 1.0, 85)
+    sub_ = df.loc[g_]
+    a1.hist(sub_["phi_min_PV_C"].clip(lower=-0.05)[lambda x: x <= 1.0], bins=bins_, color=GS["mid"], alpha=0.75, label=r"$\phi_{\min}$: vendor break-even (PV)")
+    a1.hist(sub_["phi_min_annual_C"].clip(lower=-0.05)[lambda x: x <= 1.0], bins=bins_, histtype="step", color=GS["black"], lw=1.2, ls="--",
+            label=r"$\phi_{\min}$: vendor cost covered every year")
+    a1.hist(sub_["phi_max_C"].clip(lower=-0.05)[lambda x: x <= 1.0], bins=bins_, histtype="step", color=GS["dark"], lw=1.4,
+            label=r"$\phi_{\max}$: most the hub can pay")
+    a1.axvspan(PHI_LO_MC, PHI_HI, color=GS["very_light"], zorder=0, label=r"Contract range $[0.15, 0.35]$")
+    a1.set_ylim(0, 2300)
+    a1.text(0.98, 0.55, "Above 1.0 (not shown):\n" + rf"$\phi_{{\min}}$ PV {100*(sub_.phi_min_PV_C > 1).mean():.0f}%, "
+            rf"every year {100*(sub_.phi_min_annual_C > 1).mean():.0f}%", transform=a1.transAxes, ha="right", fontsize=7,
+            bbox=dict(facecolor="white", edgecolor=GS["mid_light"]))
+    a1.annotate(rf"$\phi_{{\max}} \leq 0$ ({100*(sub_.phi_max_C <= 0).mean():.0f}%):" + "\nrural revenue cannot cover\nreading effort even at $\\phi = 0$",
+                xy=(-0.04, 2000), xytext=(0.02, 1750), fontsize=6.5, arrowprops=dict(arrowstyle="->", lw=0.6))
+    a1.set_xlabel(r"Revenue share $\phi$ (values below 0 shown at $-0.05$)"); a1.set_ylabel("Draws")
+    a1.set_title("(a) Negotiation bounds across institutional draws, scenario C", fontsize=8); a1.legend(fontsize=6.5)
+    scs = ["C_hub_financed", "D_unlimited_urban", "F_no_growth", "G_flat_fee", "H_mixed_cost", "I_variable_cost"]
+    xs = np.arange(len(scs)); w = 0.2
+    for j, (col, lab, fc, hatch) in enumerate([("random_contract", r"Random $\phi$", GS["light"], ""),
+                                              ("negotiated", "Negotiated", GS["dark"], ""),
+                                              ("negotiated_annual", "Negotiated, every-year coverage", GS["mid"], ""),
+                                              ("negotiated_annual_full", "+ full rural coverage", GS["white"], "///")]):
+        v = [nf.set_index("scenario").loc[sc, col] for sc in scs]
+        a2.bar(xs + (j - 1.5) * w, v, w, color=fc, edgecolor=GS["black"], lw=0.6, hatch=hatch, label=lab)
+    a2.set_xticks(xs); a2.set_xticklabels([sc[0] for sc in scs]); a2.set_xlabel("Scenario")
+    a2.set_ylabel("Share of draws jointly feasible (%)"); a2.legend(fontsize=6.5)
+    a2.set_title("(b) Random vs negotiated contract feasibility (identical draws)", fontsize=8)
+    fig3.savefig(os.path.join(out, "negotiated_contract.png"), dpi=300, bbox_inches="tight"); plt.close()
+    print(f"  [{time.time()-t0:.1f}s]")
+    return df, ds
 
 
-# ── Main ──────────────────────────────────────────────────────────────────────
+# ── Component 5: NPV and structural infrastructure analysis ──────────────────
+def stakeholder_flows(p):
+    r = evaluate(p); T = int(p["years"])
+    hub = np.concatenate([[-r["transfer"]], r["hub_t"]])
+    ai = np.concatenate([[0.0], r["AI_net_t"]])
+    cah = cah_cashflows(p); cah[0] += r["transfer"]
+    cons = np.concatenate([[0.0], r["cons_t"]]) + cah_cashflows(p)
+    return {"hub": hub, "ai": ai, "cah": cah, "consolidated": cons}
+
+
+def run_npv(out=OUTPUT_DIR):
+    t0 = time.time(); recs = []
+    for sc in SCENARIOS:
+        for dr in [0.03, 0.05, 0.07, 0.10]:
+            for yr in [3, 5, 7, 10]:
+                p = with_scenario(BASE, sc); p.update(discount_rate=dr, years=yr)
+                fl = stakeholder_flows(p); r = evaluate(p)
+                recs.append({"scenario": sc, "discount_rate": dr, "years": yr,
+                             **{f"npv_{k}_M": round(npv(v, dr) / 1e6, 3) for k, v in fl.items()},
+                             "sum_stakeholders_M": round(sum(npv(fl[k], dr) for k in ["hub", "ai", "cah"]) / 1e6, 3),
+                             "npv_cons_econ_M": round(r["npv_cons_econ"] / 1e6, 3),
+                             "npv_cons_displ_M": round(r["npv_cons_displ"] / 1e6, 3),
+                             "feas_all": r["feas_all"], "feas_all_annual": r["feas_all_annual"]})
+    df = pd.DataFrame(recs); df.to_csv(os.path.join(out, "npv_analysis.csv"), index=False)
+    b = df[(df.discount_rate == 0.05) & (df.years == 5)]
+    print(b[["scenario", "npv_hub_M", "npv_ai_M", "npv_cah_M", "npv_consolidated_M", "npv_cons_econ_M",
+             "npv_cons_displ_M"]].to_string(index=False))
+
+    # Structural infrastructure / unit-of-analysis sensitivity (deterministic, scenario C)
+    srows = []
+    for n_cah, sh, oit, basis in itertools.product([1, 2, 4], [1.0, 0.75, 0.5], [0.0, 0.10, 0.20], [True]):
+        q = with_scenario(dict(BASE, n_cah=n_cah, scanner_share=sh, o_IT=oit), "C_hub_financed"); r = evaluate(q)
+        srows.append({"n_cah": n_cah, "scanner_share": sh, "o_IT": oit, "cah_gap_k": round(r["transfer"] / 1e3, 1),
+                      "npv_hub_M": round(r["npv_hub"] / 1e6, 3), "npv_cons_M": round(r["npv_cons"] / 1e6, 3),
+                      "feas_all": r["feas_all"], "min_N_C": min_hub_size(dict(BASE, n_cah=n_cah, scanner_share=sh, o_IT=oit))})
+    for basis in [True, False]:
+        q = with_scenario(dict(BASE, grant_reduces_basis=basis), "B_grant"); r = evaluate(q)
+        srows.append({"n_cah": 1, "scanner_share": 1.0, "o_IT": 0.0, "grant_reduces_basis": basis,
+                      "cah_gap_k": round(-r["npv_cah"] / 1e3, 1), "npv_hub_M": round(r["npv_hub"] / 1e6, 3),
+                      "npv_cons_M": round(r["npv_cons"] / 1e6, 3), "feas_all": r["feas_all"], "scenario": "B_grant_awarded"})
+    sdf = pd.DataFrame(srows); sdf.to_csv(os.path.join(out, "infrastructure_structural.csv"), index=False)
+
+    fig, axes = plt.subplots(1, 4, figsize=(17, 4), constrained_layout=True)
+    sub = df[df.scenario == "A_baseline"]
+    for ax, (col, lab) in zip(axes, [("npv_hub_M", "(a) Hub NPV ($M)"), ("npv_ai_M", "(b) AI vendor NPV ($M)"),
+                                     ("npv_cah_M", "(c) CAH NPV ($M)"), ("npv_consolidated_M", "(d) Consolidated NPV ($M)")]):
+        pv = sub.pivot(index="discount_rate", columns="years", values=col)
+        lim = max(abs(pv.values.min()), abs(pv.values.max()))
+        im = ax.imshow(pv.values, cmap="Greys_r", aspect="auto", origin="lower", vmin=-lim, vmax=lim)
+        ax.set_xticks(range(4)); ax.set_xticklabels([f"{y}yr" for y in pv.columns])
+        ax.set_yticks(range(4)); ax.set_yticklabels([f"{d*100:.0f}%" for d in pv.index])
+        ax.set_xlabel("Time horizon"); ax.set_ylabel("Discount rate"); ax.set_title(lab, fontsize=9)
+        plt.colorbar(im, ax=ax, shrink=0.85)
+        for i in range(4):
+            for j in range(4):
+                v = pv.values[i, j]
+                ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=8, color=GS["black"] if v > 0 else GS["white"])
+    fig.savefig(os.path.join(out, "npv_analysis.png"), dpi=300, bbox_inches="tight"); plt.close()
+
+    fig2, axs = plt.subplots(1, 2, figsize=(12, 4.4), constrained_layout=True)
+    for ax, sc, pl in [(axs[0], "A_baseline", "(a) Scenario A"), (axs[1], "C_hub_financed", "(b) Scenario C")]:
+        p = with_scenario(BASE, sc); fl = stakeholder_flows(p); dr = p["discount_rate"]; t = np.arange(len(fl["hub"]))
+        for k, col, ls, mk in [("hub", GS["black"], "-", "o"), ("ai", GS["mid_dark"], "--", "s"),
+                               ("cah", GS["mid"], ":", "^"), ("consolidated", GS["mid_light"], "-.", "D")]:
+            ax.plot(t, np.cumsum(fl[k] / (1 + dr) ** t) / 1e6, color=col, ls=ls, marker=mk, lw=1.8,
+                    label={"hub": "Hub", "ai": "AI vendor", "cah": "CAH", "consolidated": "Consolidated"}[k])
+        ax.axhline(0, color=GS["mid_light"], lw=0.8, ls=":")
+        ax.set_xlabel("Year"); ax.set_ylabel("Cumulative discounted cash flow ($M)"); ax.set_title(pl, fontsize=9); ax.legend(fontsize=7)
+    fig2.savefig(os.path.join(out, "npv_cumulative.png"), dpi=300, bbox_inches="tight"); plt.close()
+    print(f"  [{time.time()-t0:.1f}s]")
+    return df
+
+
+def main():
+    os.makedirs(OUTPUT_DIR, exist_ok=True); t = time.time()
+    print("=" * 70 + "\nBusPath model v6\n" + "=" * 70)
+    r = evaluate(BASE)
+    print("Base case:", {k: (np.round(v, 3).tolist() if isinstance(v, np.ndarray) else (round(v, 3) if isinstance(v, float) else v))
+                         for k, v in r.items()})
+    print("\n[1] Scenario grid")
+    for sc in SCENARIOS:
+        run_scenario_grid(scenario=sc, tag="" if sc == "A_baseline" else f"_{sc}")
+    print("\n[2] Breakevens + contract interval"); run_optimizer()
+    print("\n[4] Monte Carlo"); mc, _ = run_monte_carlo()
+    print("\n[3] Sensitivity"); run_sensitivity(mc)
+    print("\n[5] NPV"); run_npv()
+    print(f"\nDone in {time.time()-t:.1f}s -> {OUTPUT_DIR}")
+
+
 if __name__ == "__main__":
-    t_total = time.time()
-    print("=" * 60)
-    print("AI Pathology Reimbursement Model — Full Run  v3 (Publication)")
-    print(f"Output directory: {OUTPUT_DIR}")
-    print("=" * 60)
-
-    run_scenario_grid()
-    run_optimizer()
-    run_sensitivity()
-    run_monte_carlo()
-    run_npv()
-
-    print("\n" + "=" * 60)
-    print(f"Complete in {time.time()-t_total:.1f}s")
-    print(f"\nOutputs saved to: {OUTPUT_DIR}")
-    print("  scenario_grid.csv / scenario_heatmap.png")
-    print("  optimizer_results.csv / breakeven_analysis.csv / optimizer_frontier.png")
-    print("  sensitivity_results.csv / tornado_chart.png / infra_feasibility_heatmap.png")
-    print("  monte_carlo_results.csv / monte_carlo_summary.txt")
-    print("  monte_carlo_distributions.png / monte_carlo_conditional.png")
-    print("  npv_analysis.csv / npv_analysis.png / npv_cumulative.png")
-    print("=" * 60)
+    main()
